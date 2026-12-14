@@ -13,6 +13,7 @@ import (
 	"github.com/fmotalleb/go-tools/decoder"
 	"github.com/fmotalleb/go-tools/defaulter"
 	"github.com/fmotalleb/go-tools/log"
+	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-playground/validator/v10"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
@@ -111,20 +112,21 @@ type ACMEConfig struct {
 	Challenges         []ChallengeConfig `yaml:"challenges" mapstructure:"challenges" validate:"dive"`
 }
 
-// HTTPProviderName selects the HTTP-01 solver in acme.challenges.
-const HTTPProviderName = "http"
-
 // ChallengeConfig defines one entry in acme.challenges for DNS-01 or HTTP-01.
 // Each entry selects the domains it serves through glob match patterns.
 type ChallengeConfig struct {
+	Type challenge.Type `yaml:"type" mapstructure:"type" default:"dns-01" validate:"oneof=dns-01 http-01"`
+
 	// Match lists glob patterns (see MatchDomain) of the domains served by
 	// this provider, e.g. "example.org", "*.cdn.example.org" or "*".
 	// Entries are evaluated in configuration order and the first entry whose
 	// patterns hit a domain wins. The first entry needs no patterns: it is
 	// the default provider for domains no other entry matches, and match
 	// patterns on entries after the first are required so they stay reachable.
-	Match                []string         `yaml:"match" mapstructure:"match"`
-	Name                 string           `yaml:"name" mapstructure:"name" validate:"required,oneof=arvancloud cloudflare http"`
+	Match []string `yaml:"match" mapstructure:"match"`
+
+	// Name selects the DNS provider and is ignored for HTTP-01.
+	Name                 string           `yaml:"name" mapstructure:"name"`
 	UseSOCKS5            bool             `yaml:"use_socks5" mapstructure:"use_socks5"`
 	RecursiveNameservers []string         `yaml:"recursive_nameservers" mapstructure:"recursive_nameservers"`
 	ArvanCloud           ArvanCloudConfig `yaml:"arvancloud" mapstructure:"arvancloud"`
@@ -158,7 +160,7 @@ func SelectChallenge(providers []ChallengeConfig, domain string) int {
 // UsesHTTP01 reports whether the provider selected for domain uses HTTP-01.
 func (c ACMEConfig) UsesHTTP01(domain string) bool {
 	index := SelectChallenge(c.Challenges, domain)
-	return index >= 0 && c.Challenges[index].Name == HTTPProviderName
+	return index >= 0 && c.Challenges[index].Type == challenge.HTTP01
 }
 
 // ArvanCloudConfig contains credentials and timings for ArvanCloud DNS.
@@ -217,11 +219,7 @@ func configStructLevelValidation(sl validator.StructLevel) {
 	}
 
 	domains := c.acmeDomains()
-	if len(domains) == 0 {
-		return
-	}
-
-	validateChallenges(sl, &c.ACME)
+	validateChallenges(sl, &c.ACME, len(domains) > 0)
 	validateHTTP01Domains(sl, &c, domains)
 }
 
@@ -239,9 +237,10 @@ func validateHTTP01Domains(sl validator.StructLevel, cfg *Config, domains []stri
 	}
 }
 
-// validateChallenges checks match rules and credentials for the configured providers.
-func validateChallenges(sl validator.StructLevel, acme *ACMEConfig) {
-	if len(acme.Challenges) == 0 {
+// validateChallenges always checks DNS provider names. Match rules and
+// credentials are required only when a listener requests certificates.
+func validateChallenges(sl validator.StructLevel, acme *ACMEConfig, active bool) {
+	if active && len(acme.Challenges) == 0 {
 		sl.ReportError(acme.Challenges, "ACME.Challenges", "Challenges", "dns_provider_required", "")
 		return
 	}
@@ -249,6 +248,13 @@ func validateChallenges(sl validator.StructLevel, acme *ACMEConfig) {
 	for i := range acme.Challenges {
 		p := acme.Challenges[i]
 		ns := fmt.Sprintf("ACME.Challenges[%d]", i)
+
+		if p.Type == challenge.DNS01 {
+			validateDNSProvider(sl, p, ns, active)
+		}
+		if !active {
+			continue
+		}
 
 		// Only the first entry may omit match: it is the default provider.
 		// A later entry without patterns could never be selected.
@@ -262,24 +268,25 @@ func validateChallenges(sl validator.StructLevel, acme *ACMEConfig) {
 				break
 			}
 		}
-
-		validateDNSProviderCredentials(sl, p, ns)
 	}
 }
 
-// validateDNSProviderCredentials reports missing credentials for one
-// acme.challenges entry.
-func validateDNSProviderCredentials(sl validator.StructLevel, p ChallengeConfig, ns string) {
+// validateDNSProvider checks the provider name and credentials for a DNS-01 entry.
+func validateDNSProvider(sl validator.StructLevel, p ChallengeConfig, ns string, requireCredentials bool) {
 	switch p.Name {
+	case "":
+		sl.ReportError(p.Name, ns+".Name", "Name", "required", "")
 	case "arvancloud":
-		if p.ArvanCloud.APIKey == "" {
+		if requireCredentials && p.ArvanCloud.APIKey == "" {
 			sl.ReportError(p.ArvanCloud.APIKey, ns+".ArvanCloud.APIKey", "APIKey", "dns_api_key_required", "")
 		}
 	case "cloudflare":
 		cf := p.Cloudflare
-		if cf.APIToken == "" && (cf.AuthEmail == "" || cf.AuthKey == "") {
+		if requireCredentials && cf.APIToken == "" && (cf.AuthEmail == "" || cf.AuthKey == "") {
 			sl.ReportError(cf.APIToken, ns+".Cloudflare", "Cloudflare", "dns_credentials_required", "")
 		}
+	default:
+		sl.ReportError(p.Name, ns+".Name", "Name", "oneof", "arvancloud cloudflare")
 	}
 }
 

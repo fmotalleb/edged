@@ -28,7 +28,7 @@ func TestChallengeRouterMixedOrder(t *testing.T) {
 			{Name: "cloudflare"},
 			// Match the literal wildcard identifier, independently of its apex.
 			{Name: "arvancloud", Match: []string{"[*].example.org"}},
-			{Name: config.HTTPProviderName, Match: []string{"*.example.org"}},
+			{Type: challenge.HTTP01, Match: []string{"*.example.org"}},
 		},
 		probers: []authorizationSolver{&defaultDNS, &wildcardDNS, &httpSolver},
 	}
@@ -48,7 +48,7 @@ func TestChallengeRouterMixedOrder(t *testing.T) {
 func TestChallengeRouterWildcardUsingHTTP(t *testing.T) {
 	var httpSolver recordingProber
 	router := challengeRouter{
-		entries: []config.ChallengeConfig{{Name: config.HTTPProviderName}},
+		entries: []config.ChallengeConfig{{Type: challenge.HTTP01}},
 		probers: []authorizationSolver{&httpSolver},
 	}
 	err := router.Solve([]legoacme.Authorization{
@@ -62,7 +62,7 @@ func TestChallengeRouterWildcardUsingHTTP(t *testing.T) {
 func TestChallengeRouterRequiresSelectedChallengeType(t *testing.T) {
 	m := &Manager{cfg: config.ACMEConfig{Challenges: []config.ChallengeConfig{
 		{Name: "cloudflare", Cloudflare: config.CloudflareConfig{APIToken: "test-token"}},
-		{Name: config.HTTPProviderName, Match: []string{"www.example.org"}},
+		{Type: challenge.HTTP01, Name: "arvancloud", Match: []string{"www.example.org"}},
 	}}}
 	router, err := m.newChallengeRouter(t.Context(), nil, defaultManagerOptions())
 	assert.NoError(t, err)
@@ -85,4 +85,12 @@ func TestChallengeRouterRequiresSelectedChallengeType(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.domain)
 		})
 	}
+}
+
+func TestResolveRecursiveNameserversSkipsHTTP01(t *testing.T) {
+	entries := []config.ChallengeConfig{
+		{Type: challenge.HTTP01, Name: "cloudflare", RecursiveNameservers: []string{"192.0.2.1"}},
+		{Type: challenge.DNS01, Name: "cloudflare", RecursiveNameservers: []string{"192.0.2.2"}},
+	}
+	assert.Equal(t, entries[1].RecursiveNameservers, resolveRecursiveNameservers(entries, nil))
 }

@@ -149,7 +149,7 @@ acme:
   # domain solves that domain's challenge. Domains matched by no entry fall
   # back to the FIRST entry, so entry #1 doubles as the default provider.
   # Match may be omitted on the first entry only; later entries require it.
-  # Supported providers: "arvancloud", "cloudflare", "http"
+  # Type defaults to "dns-01". Only DNS-01 uses a provider name and credentials.
   challenges:
     # --------------------------------------------------------------------------
     # 1. ArvanCloud DNS Provider (default: serves every domain not matched
@@ -197,6 +197,6 @@ acme:
         ttl: 300                 # TTL in seconds for created TXT records
 
     # HTTP-01 requires public port 80 for these hosts to reach the HTTP listener.
-    - name: "http"
+    - type: "http-01"
       match:
         - "public.example.net"

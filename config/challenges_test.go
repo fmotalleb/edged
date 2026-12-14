@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/go-acme/lego/v4/challenge"
 
 	"github.com/fmotalleb/edged/config"
 )
@@ -48,7 +49,8 @@ func TestLoadWithPerDomainChallenges(t *testing.T) {
     - name: "cloudflare"
       cloudflare:
         api_token: "cf-token"
-    - name: "arvancloud"
+    - type: dns-01
+      name: "arvancloud"
       match:
         - "example.org"
         - "*.example.org"
@@ -62,6 +64,8 @@ func TestLoadWithPerDomainChallenges(t *testing.T) {
 	}
 
 	assert.Equal(t, "cloudflare", cfg.ACME.Challenges[0].Name)
+	assert.Equal(t, challenge.DNS01, cfg.ACME.Challenges[0].Type)
+	assert.Equal(t, challenge.DNS01, cfg.ACME.Challenges[1].Type)
 	assert.Equal(t, 0, len(cfg.ACME.Challenges[0].Match), "the default entry may omit match")
 	assert.Equal(t, []string{"example.org", "*.example.org"}, cfg.ACME.Challenges[1].Match)
 
@@ -172,7 +176,21 @@ func TestLoadRejectsUnknownProviderName(t *testing.T) {
 	if err == nil {
 		return
 	}
-	assert.Contains(t, err.Error(), "ACME.Challenges[0].Name must be one of [arvancloud cloudflare http]")
+	assert.Contains(t, err.Error(), "ACME.Challenges[0].Name must be one of [arvancloud cloudflare]")
+}
+
+func TestLoadValidatesDNSProviderNameWithoutACMEListener(t *testing.T) {
+	_, err := loadConfig(t, `
+listeners:
+  - address: ":8080"
+acme:
+  challenges:
+    - name: route53
+`)
+	assert.Error(t, err)
+	if err != nil {
+		assert.Contains(t, err.Error(), "ACME.Challenges[0].Name must be one of [arvancloud cloudflare]")
+	}
 }
 
 func TestLoadHTTP01Provider(t *testing.T) {
@@ -181,12 +199,18 @@ func TestLoadHTTP01Provider(t *testing.T) {
 	const dns = `    - name: cloudflare
       cloudflare:
         api_token: test-token`
-	const http = `    - name: http`
+	const http = `    - type: http-01`
 
 	tests := []struct {
 		name, httpListener, domains, providers, wantErr string
 	}{
 		{"HTTP only without credentials", httpListener, `["example.org"]`, http, ""},
+		{"HTTP ignores DNS provider name", httpListener, `["example.org"]`, http + `
+      name: cloudflare`, ""},
+		{"HTTP accepts an arbitrary name", httpListener, `["example.org"]`, http + `
+      name: public-web`, ""},
+		{"name alone cannot select HTTP", httpListener, `["example.org"]`, `    - name: http`, "Name must be one of [arvancloud cloudflare]"},
+		{"unsupported challenge type", httpListener, `["example.org"]`, `    - type: tls-alpn-01`, "Type must be one of [dns-01 http-01]"},
 		{"mixed wildcard DNS and HTTP match", httpListener, `["*.example.org", "web.example.net"]`, dns + "\n" + http + `
       match: ["*.example.net"]`, ""},
 		{"HTTP as default with wildcard DNS override", httpListener, `["*.example.org", "example.net"]`, http + "\n" + dns + `

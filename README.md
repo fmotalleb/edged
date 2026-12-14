@@ -27,7 +27,7 @@
 4. **Per-Domain ACME Challenge Support**:
    - **Cloudflare DNS**: Implements Let's Encrypt DNS-01 challenges via Cloudflare v4 API using scoped API tokens (`CLOUDFLARE_DNS_API_TOKEN`) or legacy global API keys.
    - **ArvanCloud CDN DNS**: Integrated with ArvanCloud API (`ARVANCLOUD_API_KEY`) for seamless TXT record creation and cleanup.
-   - Add `name: http` to `acme.challenges` to serve HTTP-01 for selected hostnames. HTTP and DNS entries share the same ordered `match` patterns.
+   - Set `type: http-01` in an `acme.challenges` entry to serve HTTP-01 for selected hostnames. HTTP and DNS entries share the same ordered `match` patterns.
    - Automatically generates wildcard certificates (`*.example.com`) without manual intervention.
 
 6. **TLS Passthrough / No TLS Termination (`no_tls_termination`)**:
@@ -166,7 +166,7 @@ acme:
         polling_interval: 2
         ttl: 600
 
-    - name: "http"
+    - type: "http-01"
       match:
         - "public.example.net"
 ```
@@ -177,7 +177,8 @@ acme:
 
 One certificate request can use both challenge types. In the example above, edged validates `public.example.net` with HTTP-01, `example.com` through Cloudflare, and `cdn.example.org` through ArvanCloud.
 
-- Set `name` to `arvancloud` or `cloudflare` for DNS-01 and supply that provider's credentials. Use `http` for HTTP-01 without DNS credentials.
+- The challenge `type` defaults to `dns-01`. For DNS-01, set `name` to `arvancloud` or `cloudflare` and supply that provider's credentials.
+- Set `type: http-01` for HTTP-01. Edged ignores `name` and DNS credentials for these entries.
 - For HTTP-01, public port 80 on each selected hostname must reach a configured HTTP listener. Edged serves active tokens under `/.well-known/acme-challenge/` before applying redirects or proxy routes.
 - Entries are evaluated in order: the **first entry whose patterns hit** the challenged domain solves that challenge.
 - Domains matched by nobody are served by the **first** entry, which is therefore the default provider (its `match` may be omitted).

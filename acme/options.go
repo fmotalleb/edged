@@ -390,16 +390,17 @@ func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, option
 	entries := m.cfg.Challenges
 	providers := make([]challenge.Provider, len(entries))
 	for i := range entries {
-		if entries[i].Name == config.HTTPProviderName {
-			if m.httpChallenge == nil {
-				m.httpChallenge = &httpChallengeProvider{}
-			}
+		switch entries[i].Type {
+		case challenge.HTTP01:
 			continue
-		}
-		var err error
-		providers[i], err = m.newDNS01Provider(ctx, options, &entries[i])
-		if err != nil {
-			return nil, err
+		case "", challenge.DNS01:
+			var err error
+			providers[i], err = m.newDNS01Provider(ctx, options, &entries[i])
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("unsupported ACME challenge type %q", entries[i].Type)
 		}
 	}
 
@@ -409,18 +410,22 @@ func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, option
 	for i, p := range entries {
 		solvers := resolver.NewSolversManager(core)
 		var err error
-		if p.Name == config.HTTPProviderName {
+		if p.Type == challenge.HTTP01 {
+			if m.httpChallenge == nil {
+				m.httpChallenge = &httpChallengeProvider{}
+			}
 			err = solvers.SetHTTP01Provider(m.httpChallenge)
 		} else {
 			provider := timedDNSProvider{Provider: providers[i], propagationTiming: timeouts}
 			err = solvers.SetDNS01Provider(provider, dns01.AddRecursiveNameservers(nameservers))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to configure ACME provider %q: %w", p.Name, err)
+			return nil, fmt.Errorf("failed to configure ACME challenge %d: %w", i, err)
 		}
 		router.probers = append(router.probers, resolver.NewProber(solvers))
-		logger.Info("Configured ACME challenge provider",
-			zap.String("provider", p.Name),
+		logger.Info("Configured ACME challenge",
+			zap.Stringer("type", p.Type),
+			zap.String("name", p.Name),
 			zap.Strings("match", p.Match),
 			zap.Bool("default", i == 0))
 	}
@@ -436,7 +441,7 @@ func resolveRecursiveNameservers(providers []config.ChallengeConfig, override []
 	}
 
 	for i := range providers {
-		if providers[i].Name != config.HTTPProviderName && len(providers[i].RecursiveNameservers) > 0 {
+		if providers[i].Type != challenge.HTTP01 && len(providers[i].RecursiveNameservers) > 0 {
 			return providers[i].RecursiveNameservers
 		}
 	}

@@ -33,7 +33,7 @@ func (r *challengeRouter) Solve(authorizations []legoacme.Authorization) error {
 		if idx < 0 {
 			return fmt.Errorf("no ACME challenge provider configured for %q", domain)
 		}
-		if auth.Wildcard && r.entries[idx].Name == config.HTTPProviderName {
+		if auth.Wildcard && r.entries[idx].Type == challenge.HTTP01 {
 			return fmt.Errorf("wildcard domain %q requires a DNS-01 provider", domain)
 		}
 		groups[idx] = append(groups[idx], auth)
