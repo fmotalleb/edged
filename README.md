@@ -24,10 +24,10 @@
    - **Background Renewal Daemon**: Automatically checks and renews certificates when they enter the renewal window (default: 30 days remaining).
    - **Disk & Memory Caching**: Persists certificates and ECDSA account keys securely to disk (`acme_storage/`).
 
-4. **Multi-Provider DNS-01 Challenge Support (Wildcard Certificates)**:
+4. **Per-Domain ACME Challenge Support**:
    - **Cloudflare DNS**: Implements Let's Encrypt DNS-01 challenges via Cloudflare v4 API using scoped API tokens (`CLOUDFLARE_DNS_API_TOKEN`) or legacy global API keys.
    - **ArvanCloud CDN DNS**: Integrated with ArvanCloud API (`ARVANCLOUD_API_KEY`) for seamless TXT record creation and cleanup.
-   - **Per-Domain Provider Routing**: `acme.dns_providers` is an ordered list where every entry selects its domains with glob `match` patterns (`example.org`, `*.example.org`, `*`), so each domain is challenged through its own DNS provider. The first matching entry wins; unmatched domains use the first entry (the default).
+   - Add `name: http` to `acme.challenges` to serve HTTP-01 for selected hostnames. HTTP and DNS entries share the same ordered `match` patterns.
    - Automatically generates wildcard certificates (`*.example.com`) without manual intervention.
 
 6. **TLS Passthrough / No TLS Termination (`no_tls_termination`)**:
@@ -102,6 +102,7 @@ listeners:
         - "*.example.com"
         - "cdn.example.org"
         - "*.cdn.example.org"
+        - "public.example.net"
     routes:
       - host: "example.com"
         path_prefix: "/"
@@ -138,13 +139,11 @@ acme:
   renew_before_days: 30
   check_interval_hours: 24
 
-  # Ordered per-domain DNS providers: the first entry whose glob `match`
-  # patterns hit a domain solves that domain's DNS-01 challenge;
-  # unmatched domains fall back to the
-  # first entry (the default provider).
-  dns_providers:
+  # The first matching entry solves each domain's ACME challenge.
+  # Unmatched domains fall back to the first entry.
+  challenges:
     # Default provider for every domain not matched by a later entry
-    - name: "cloudflare"       # "cloudflare" or "arvancloud"
+    - name: "cloudflare"
       use_socks5: true
       cloudflare:
         api_token: "your_cloudflare_dns_api_token_here"
@@ -166,20 +165,26 @@ acme:
         propagation_timeout: 120
         polling_interval: 2
         ttl: 600
+
+    - name: "http"
+      match:
+        - "public.example.net"
 ```
 
 ---
 
-## 🌐 Per-Domain DNS Providers (`acme.dns_providers`)
+## 🌐 Per-Domain ACME Challenges (`acme.challenges`)
 
-DNS-01 challenges are routed per domain, so a single certificate request can span zones hosted at different DNS providers — `example.com` is challenged through Cloudflare while `cdn.example.org` is challenged through ArvanCloud:
+One certificate request can use both challenge types. In the example above, edged validates `public.example.net` with HTTP-01, `example.com` through Cloudflare, and `cdn.example.org` through ArvanCloud.
 
-- Each entry sets its `name` (`arvancloud` or `cloudflare`), that provider's credentials, and an optional list of glob `match` patterns.
+- Set `name` to `arvancloud` or `cloudflare` for DNS-01 and supply that provider's credentials. Use `http` for HTTP-01 without DNS credentials.
+- For HTTP-01, public port 80 on each selected hostname must reach a configured HTTP listener. Edged serves active tokens under `/.well-known/acme-challenge/` before applying redirects or proxy routes.
 - Entries are evaluated in order: the **first entry whose patterns hit** the challenged domain solves that challenge.
 - Domains matched by nobody are served by the **first** entry, which is therefore the default provider (its `match` may be omitted).
 - `match` patterns use Go glob syntax: `*` matches any run of characters, `?` matches a single character, and `[abc]` matches a character class. Matching is case-insensitive.
 - Two domain-specific rules keep wildcards intuitive: a pattern of `*.example.org` also matches the zone apex `example.org`, and a wildcard certificate `*.example.org` counts as matched by a plain `example.org` pattern — its DNS-01 challenge is presented on the apex name.
-- Configuration validation fails before startup when a `use_acme` listener exists without any `acme.dns_providers` entry, when a later entry has a missing or malformed `match`, or when an entry lacks working credentials.
+- An HTTP entry may use glob patterns to select individual hosts. Requesting a wildcard certificate such as `*.example.org` requires a matching or default DNS provider.
+- Configuration validation fails before startup when a `use_acme` listener exists without any `acme.challenges` entry, when a later entry has a missing or malformed `match`, or when an entry lacks working credentials.
 
 ---
 

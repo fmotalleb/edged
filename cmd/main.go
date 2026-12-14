@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -82,23 +83,29 @@ func runServer(ctx context.Context) error {
 			logger.Fatal("Failed to initialize ACME Manager", zap.Error(err))
 			return err
 		}
-
-		// Ensure all required certificates are present or obtain them via DNS-01 / HTTP-01
-		logger.Info("Verifying TLS certificates for configured domains...")
-		if err := acmeMgr.EnsureDomains(ctx, acmeDomains); err != nil {
-			logger.Warn("Warning during certificate verification/acquisition", zap.Error(err))
-			logger.Info("Note: The server will continue booting and attempt on-demand acquisition during TLS handshakes.")
-		}
-
-		// Start background certificate renewal loop
-		acmeMgr.StartRenewalDaemon(ctx, acmeDomains)
 	} else {
 		logger.Info("No ACME TLS domains configured. Running with manual certificates or plain HTTP only.")
 	}
 
-	// Initialize and boot reverse proxy listeners
 	srv := proxy.NewServer(cfg, acmeMgr)
-	if err := srv.Start(ctx); err != nil {
+	startRemaining := srv.Start
+	if slices.ContainsFunc(acmeDomains, cfg.ACME.UsesHTTP01) {
+		if err := srv.StartHTTP(ctx); err != nil {
+			return fmt.Errorf("start HTTP listeners for HTTP-01: %w", err)
+		}
+		startRemaining = srv.StartHTTPS
+	}
+
+	if acmeMgr != nil {
+		logger.Info("Verifying TLS certificates for configured domains...")
+		if err := acmeMgr.EnsureDomains(ctx, acmeDomains); err != nil {
+			logger.Warn("Warning during certificate verification/acquisition", zap.Error(err))
+		}
+
+		acmeMgr.StartRenewalDaemon(ctx, acmeDomains)
+	}
+
+	if err := startRemaining(ctx); err != nil {
 		logger.Fatal("Failed to start server listeners", zap.Error(err))
 		return err
 	}

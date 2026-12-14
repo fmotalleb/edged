@@ -100,20 +100,23 @@ type RouteConfig struct {
 // Note: Email is only *conditionally* required (when a listener uses ACME), so it
 // isn't marked `required` here; that's enforced in configStructLevelValidation.
 type ACMEConfig struct {
-	Email              string              `yaml:"email" mapstructure:"email" validate:"omitempty,email"`
-	DirectoryURL       string              `yaml:"directory_url" mapstructure:"directory_url" default:"https://acme-v02.api.letsencrypt.org/directory" validate:"omitempty,url"`
-	VerifySSL          *bool               `yaml:"verify_ssl" mapstructure:"verify_ssl" env:"VERIFY_SSL_ACME"`
-	SOCKS5Proxy        string              `yaml:"socks5_proxy" mapstructure:"socks5_proxy"`
-	StoragePath        string              `yaml:"storage_path" mapstructure:"storage_path" default:"./acme_storage"`
-	RenewBeforeDays    int                 `yaml:"renew_before_days" mapstructure:"renew_before_days" default:"30" validate:"gte=1"`
-	CheckIntervalHours int                 `yaml:"check_interval_hours" mapstructure:"check_interval_hours" default:"24" validate:"gte=1"`
-	ClientTimeout      time.Duration       `yaml:"client_timeout" mapstructure:"client_timeout" default:"40s"`
-	DNSProviders       []DNSProviderConfig `yaml:"dns_providers" mapstructure:"dns_providers" validate:"dive"`
+	Email              string            `yaml:"email" mapstructure:"email" validate:"omitempty,email"`
+	DirectoryURL       string            `yaml:"directory_url" mapstructure:"directory_url" default:"https://acme-v02.api.letsencrypt.org/directory" validate:"omitempty,url"`
+	VerifySSL          *bool             `yaml:"verify_ssl" mapstructure:"verify_ssl" env:"VERIFY_SSL_ACME"`
+	SOCKS5Proxy        string            `yaml:"socks5_proxy" mapstructure:"socks5_proxy"`
+	StoragePath        string            `yaml:"storage_path" mapstructure:"storage_path" default:"./acme_storage"`
+	RenewBeforeDays    int               `yaml:"renew_before_days" mapstructure:"renew_before_days" default:"30" validate:"gte=1"`
+	CheckIntervalHours int               `yaml:"check_interval_hours" mapstructure:"check_interval_hours" default:"24" validate:"gte=1"`
+	ClientTimeout      time.Duration     `yaml:"client_timeout" mapstructure:"client_timeout" default:"40s"`
+	Challenges         []ChallengeConfig `yaml:"challenges" mapstructure:"challenges" validate:"dive"`
 }
 
-// DNSProviderConfig defines settings for one DNS-01 challenge provider.
+// HTTPProviderName selects the HTTP-01 solver in acme.challenges.
+const HTTPProviderName = "http"
+
+// ChallengeConfig defines one entry in acme.challenges for DNS-01 or HTTP-01.
 // Each entry selects the domains it serves through glob match patterns.
-type DNSProviderConfig struct {
+type ChallengeConfig struct {
 	// Match lists glob patterns (see MatchDomain) of the domains served by
 	// this provider, e.g. "example.org", "*.cdn.example.org" or "*".
 	// Entries are evaluated in configuration order and the first entry whose
@@ -121,7 +124,7 @@ type DNSProviderConfig struct {
 	// the default provider for domains no other entry matches, and match
 	// patterns on entries after the first are required so they stay reachable.
 	Match                []string         `yaml:"match" mapstructure:"match"`
-	Name                 string           `yaml:"name" mapstructure:"name" validate:"required,oneof=arvancloud cloudflare"`
+	Name                 string           `yaml:"name" mapstructure:"name" validate:"required,oneof=arvancloud cloudflare http"`
 	UseSOCKS5            bool             `yaml:"use_socks5" mapstructure:"use_socks5"`
 	RecursiveNameservers []string         `yaml:"recursive_nameservers" mapstructure:"recursive_nameservers"`
 	ArvanCloud           ArvanCloudConfig `yaml:"arvancloud" mapstructure:"arvancloud"`
@@ -132,15 +135,15 @@ type DNSProviderConfig struct {
 // for the given domain. It does not consider the entry's position, so the
 // default entry (the first one) reports false for domains outside its match
 // patterns even though it still serves them as the fallback.
-func (p DNSProviderConfig) MatchesDomain(domain string) bool {
+func (p ChallengeConfig) MatchesDomain(domain string) bool {
 	return MatchGlobs(p.Match, domain)
 }
 
-// SelectDNSProvider returns the index of the provider entry selected for the
+// SelectChallenge returns the index of the provider entry selected for the
 // domain: the first entry whose match globs hit the domain, falling back to
 // the first configured entry (the default provider). It returns -1 when no
 // provider is configured.
-func SelectDNSProvider(providers []DNSProviderConfig, domain string) int {
+func SelectChallenge(providers []ChallengeConfig, domain string) int {
 	if len(providers) == 0 {
 		return -1
 	}
@@ -150,6 +153,12 @@ func SelectDNSProvider(providers []DNSProviderConfig, domain string) int {
 		}
 	}
 	return 0
+}
+
+// UsesHTTP01 reports whether the provider selected for domain uses HTTP-01.
+func (c ACMEConfig) UsesHTTP01(domain string) bool {
+	index := SelectChallenge(c.Challenges, domain)
+	return index >= 0 && c.Challenges[index].Name == HTTPProviderName
 }
 
 // ArvanCloudConfig contains credentials and timings for ArvanCloud DNS.
@@ -207,27 +216,39 @@ func configStructLevelValidation(sl validator.StructLevel) {
 		sl.ReportError(c.ACME.Email, "ACME.Email", "Email", "required_with_acme", "")
 	}
 
-	if len(c.acmeDomains()) == 0 {
+	domains := c.acmeDomains()
+	if len(domains) == 0 {
 		return
 	}
 
-	validateDNSProviders(sl, &c.ACME)
+	validateChallenges(sl, &c.ACME)
+	validateHTTP01Domains(sl, &c, domains)
 }
 
-// validateDNSProviders checks the acme.dns_providers list. Because only the
-// DNS-01 solver is wired, at least one entry is mandatory whenever a listener
-// acquires certificates, every entry must be selectable (match globs) and
-// parseable, and every entry must hold working credentials for its provider —
-// a broken entry otherwise only fails during certificate issuance.
-func validateDNSProviders(sl validator.StructLevel, acme *ACMEConfig) {
-	if len(acme.DNSProviders) == 0 {
-		sl.ReportError(acme.DNSProviders, "ACME.DNSProviders", "DNSProviders", "dns_provider_required", "")
+func validateHTTP01Domains(sl validator.StructLevel, cfg *Config, domains []string) {
+	hasHTTPListener := slices.ContainsFunc(cfg.Listeners, func(l ListenerConfig) bool { return l.Protocol == "http" })
+	for _, domain := range domains {
+		if !cfg.ACME.UsesHTTP01(domain) {
+			continue
+		}
+		if strings.HasPrefix(domain, "*.") {
+			sl.ReportError(domain, "ACME.Challenges", "Challenges", "http_wildcard", domain)
+		} else if !hasHTTPListener {
+			sl.ReportError(domain, "Listeners", "Listeners", "http_listener_required", domain)
+		}
+	}
+}
+
+// validateChallenges checks match rules and credentials for the configured providers.
+func validateChallenges(sl validator.StructLevel, acme *ACMEConfig) {
+	if len(acme.Challenges) == 0 {
+		sl.ReportError(acme.Challenges, "ACME.Challenges", "Challenges", "dns_provider_required", "")
 		return
 	}
 
-	for i := range acme.DNSProviders {
-		p := acme.DNSProviders[i]
-		ns := fmt.Sprintf("ACME.DNSProviders[%d]", i)
+	for i := range acme.Challenges {
+		p := acme.Challenges[i]
+		ns := fmt.Sprintf("ACME.Challenges[%d]", i)
 
 		// Only the first entry may omit match: it is the default provider.
 		// A later entry without patterns could never be selected.
@@ -247,8 +268,8 @@ func validateDNSProviders(sl validator.StructLevel, acme *ACMEConfig) {
 }
 
 // validateDNSProviderCredentials reports missing credentials for one
-// acme.dns_providers entry.
-func validateDNSProviderCredentials(sl validator.StructLevel, p DNSProviderConfig, ns string) {
+// acme.challenges entry.
+func validateDNSProviderCredentials(sl validator.StructLevel, p ChallengeConfig, ns string) {
 	switch p.Name {
 	case "arvancloud":
 		if p.ArvanCloud.APIKey == "" {
@@ -373,13 +394,17 @@ func formatFieldError(fe validator.FieldError) string {
 	case "required_without_redirect":
 		return ns + " is required (route has no upstream and listener does not redirect_to_https)"
 	case "dns_provider_required":
-		return ns + " is required: at least one acme.dns_providers entry must be configured when a listener uses use_acme (DNS-01 is the only challenge solver)"
+		return ns + " is required: at least one acme.challenges entry must be configured when a listener uses use_acme"
+	case "http_wildcard":
+		return fmt.Sprintf("%s selects HTTP-01 for %q, but wildcard certificates require DNS-01", ns, fe.Param())
+	case "http_listener_required":
+		return fmt.Sprintf("%s must include an HTTP listener to serve the HTTP-01 challenge for %q", ns, fe.Param())
 	case "match_required":
-		return ns + " is required for acme.dns_providers entries after the first one (the first entry is the default provider)"
+		return ns + " is required for acme.challenges entries after the first one (the first entry is the default provider)"
 	case "invalid_domain_pattern":
 		return fmt.Sprintf("%s contains an invalid glob pattern '%s'", ns, fe.Param())
 	case "dns_api_key_required":
-		return ns + " is required to solve DNS-01 challenges (set arvancloud.api_key on this acme.dns_providers entry)"
+		return ns + " is required to solve DNS-01 challenges (set arvancloud.api_key on this acme.challenges entry)"
 	case "dns_credentials_required":
 		return ns + " is incomplete: provide cloudflare api_token OR (auth_email and auth_key) to solve DNS-01 challenges"
 	default:
@@ -388,8 +413,7 @@ func formatFieldError(fe validator.FieldError) string {
 }
 
 // acmeDomains collects all unique domains across all HTTPS listeners that
-// use ACME, lowercased and trimmed. The DNS-01 challenge solvers are the only
-// ones wired up, so every returned domain requires a DNS provider.
+// use ACME, lowercased and trimmed.
 func (c *Config) acmeDomains() []string {
 	domainSet := make(map[string]struct{})
 	for _, l := range c.Listeners {

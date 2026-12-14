@@ -15,7 +15,7 @@ listeners:
   - name: "http-listener"
     address: "0.0.0.0:80"
     protocol: "http"
-    redirect_to_https: true # If true, redirects all incoming HTTP requests to HTTPS (port 443)
+    redirect_to_https: true # Redirects to HTTPS after serving active HTTP-01 challenges
     # PROXY protocol for inbound connections (e.g., from HAProxy, AWS NLB).
     # Options: "none" (default), "1" (text), "2" (binary).
     # When enabled, the proxy parses PROXY protocol headers to extract the real client IP.
@@ -45,6 +45,7 @@ listeners:
       domains:
         - "cdn.example.org"
         - "*.cdn.example.org"
+        - "public.example.net"
     routes:
       # Route 1: Exact domain routing
       - host: "example.com"
@@ -138,7 +139,7 @@ acme:
   renew_before_days: 30      # Renew certificates when less than 30 days remain
   check_interval_hours: 24   # How often to check for expiring certificates
 
-  # DNS-01 Challenge Provider Settings (Required for Wildcard certificates)
+  # ACME Challenge Providers (wildcard certificates require DNS-01)
   # Ordered list of providers, each serving the domains selected by its glob
   # "match" patterns:
   #   "example.org"   - that exact name (and its wildcard certificate)
@@ -148,8 +149,8 @@ acme:
   # domain solves that domain's challenge. Domains matched by no entry fall
   # back to the FIRST entry, so entry #1 doubles as the default provider.
   # Match may be omitted on the first entry only; later entries require it.
-  # Supported providers: "arvancloud", "cloudflare"
-  dns_providers:
+  # Supported providers: "arvancloud", "cloudflare", "http"
+  challenges:
     # --------------------------------------------------------------------------
     # 1. ArvanCloud DNS Provider (default: serves every domain not matched
     #    by a later entry)
@@ -194,3 +195,8 @@ acme:
         propagation_timeout: 120 # Maximum time in seconds to wait for DNS propagation
         polling_interval: 2      # Interval in seconds between DNS check polls
         ttl: 300                 # TTL in seconds for created TXT records
+
+    # HTTP-01 requires public port 80 for these hosts to reach the HTTP listener.
+    - name: "http"
+      match:
+        - "public.example.net"

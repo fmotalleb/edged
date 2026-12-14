@@ -37,10 +37,27 @@ func NewServer(cfg *config.Config, acmeMgr *acme.Manager) *Server {
 
 // Start boots up all network listeners in separate goroutines.
 func (s *Server) Start(ctx context.Context) error {
+	return s.startListeners(ctx, "")
+}
+
+// StartHTTP binds the plain HTTP listeners so they can serve HTTP-01 during issuance.
+func (s *Server) StartHTTP(ctx context.Context) error {
+	return s.startListeners(ctx, "http")
+}
+
+// StartHTTPS starts the remaining listeners after certificate acquisition.
+func (s *Server) StartHTTPS(ctx context.Context) error {
+	return s.startListeners(ctx, "https")
+}
+
+func (s *Server) startListeners(ctx context.Context, protocol string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, l := range s.cfg.Listeners {
+		if protocol != "" && l.Protocol != protocol {
+			continue
+		}
 		handler, err := s.buildHandler(ctx, l)
 		if err != nil {
 			return err
@@ -62,7 +79,12 @@ func (s *Server) Start(ctx context.Context) error {
 				return err
 			}
 		} else {
-			s.startHTTPListener(ctx, l, srv)
+			if s.acmeMgr != nil {
+				srv.Handler = s.acmeMgr.HTTPChallengeHandler(handler)
+			}
+			if err := s.startHTTPListener(ctx, l, srv); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -143,26 +165,6 @@ func (s *Server) startTLSProxyProtocol(ctx context.Context, l config.ListenerCon
 	return nil
 }
 
-// startHTTPProxyProtocol creates a proxy protocol listener, appends the server, and starts it.
-func (s *Server) startHTTPProxyProtocol(ctx context.Context, l config.ListenerConfig, srv *http.Server, logger *zap.Logger) error {
-	rawListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", l.Address)
-	if err != nil {
-		return fmt.Errorf("tcp listen on %s for PROXY protocol: %w", l.Address, err)
-	}
-	srvppListener := &proxyproto.Listener{Listener: rawListener}
-	s.servers = append(s.servers, srv)
-	go func(name string, s *http.Server) {
-		logger.Info("Starting HTTP server listener with PROXY protocol",
-			zap.String("listener", name),
-			zap.String("address", rawListener.Addr().String()),
-			zap.String("proxy_protocol", l.ProxyProtocol))
-		if err := s.Serve(srvppListener); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("Fatal HTTP server error", zap.String("listener", name), zap.Error(err))
-		}
-	}(l.Name, srv)
-	return nil
-}
-
 // startHTTPSListener configures and starts an HTTPS listener.
 func (s *Server) startHTTPSListener(ctx context.Context, l config.ListenerConfig, srv *http.Server, handler http.Handler) error {
 	logger := log.FromContext(ctx)
@@ -207,23 +209,27 @@ func (s *Server) startHTTPSListener(ctx context.Context, l config.ListenerConfig
 }
 
 // startHTTPListener configures and starts an HTTP listener.
-func (s *Server) startHTTPListener(ctx context.Context, l config.ListenerConfig, srv *http.Server) {
+func (s *Server) startHTTPListener(ctx context.Context, l config.ListenerConfig, srv *http.Server) error {
 	logger := log.FromContext(ctx)
 
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", l.Address)
+	if err != nil {
+		return fmt.Errorf("listen for HTTP on %s: %w", l.Address, err)
+	}
+	srv.Addr = listener.Addr().String()
 	if proxyProtocolEnabled(l.ProxyProtocol) {
-		if err := s.startHTTPProxyProtocol(ctx, l, srv, logger); err != nil {
-			logger.Fatal("Failed to start HTTP listener with PROXY protocol", zap.String("listener", l.Name), zap.Error(err))
-		}
-		return
+		listener = &proxyproto.Listener{Listener: listener}
 	}
 
 	s.servers = append(s.servers, srv)
-	go func(name, addr string, s *http.Server) {
-		logger.Info("Starting HTTP server listener", zap.String("listener", name), zap.String("address", addr))
-		if err := s.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("Fatal HTTP server error", zap.String("listener", name), zap.Error(err))
+	go func() {
+		logger.Info("Starting HTTP server listener", zap.String("listener", l.Name), zap.String("address", srv.Addr),
+			zap.String("proxy_protocol", l.ProxyProtocol))
+		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
+			logger.Fatal("Fatal HTTP server error", zap.String("listener", l.Name), zap.Error(err))
 		}
-	}(l.Name, l.Address, srv)
+	}()
+	return nil
 }
 
 // Stop gracefully shuts down all running HTTP/HTTPS listeners.

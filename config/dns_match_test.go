@@ -62,19 +62,19 @@ func TestValidateGlobPattern(t *testing.T) {
 	assert.Error(t, ValidateGlobPattern("x\\"))
 }
 
-func TestSelectDNSProvider(t *testing.T) {
-	providers := []DNSProviderConfig{
+func TestSelectChallenge(t *testing.T) {
+	providers := []ChallengeConfig{
 		{Name: "cloudflare"}, // Default entry without match.
 		{Name: "arvancloud", Match: []string{"example.org"}},       // Apex pattern for one zone.
 		{Name: "cloudflare", Match: []string{"*.cdn.example.org"}}, // Wildcard pattern for another.
 	}
 
-	assert.Equal(t, -1, SelectDNSProvider(nil, "example.org"), "no provider configured")
+	assert.Equal(t, -1, SelectChallenge(nil, "example.org"), "no provider configured")
 
-	assert.Equal(t, 0, SelectDNSProvider(providers, "example.com"), "unmatched domains use the default entry")
-	assert.Equal(t, 0, SelectDNSProvider(providers, "www.example.org"), "apex pattern does not cover subdomains")
-	assert.Equal(t, 1, SelectDNSProvider(providers, "example.org"), "apex pattern matches its zone")
-	assert.Equal(t, 1, SelectDNSProvider(providers, "*.example.org"), "wildcard certificate resolves via its apex")
-	assert.Equal(t, 2, SelectDNSProvider(providers, "img.cdn.example.org"), "wildcard pattern matches the zone")
-	assert.Equal(t, 2, SelectDNSProvider(providers, "cdn.example.org"), "wildcard pattern covers its apex challenge")
+	assert.Equal(t, 0, SelectChallenge(providers, "example.com"), "unmatched domains use the default entry")
+	assert.Equal(t, 0, SelectChallenge(providers, "www.example.org"), "apex pattern does not cover subdomains")
+	assert.Equal(t, 1, SelectChallenge(providers, "example.org"), "apex pattern matches its zone")
+	assert.Equal(t, 1, SelectChallenge(providers, "*.example.org"), "wildcard certificate resolves via its apex")
+	assert.Equal(t, 2, SelectChallenge(providers, "img.cdn.example.org"), "wildcard pattern matches the zone")
+	assert.Equal(t, 2, SelectChallenge(providers, "cdn.example.org"), "wildcard pattern covers its apex challenge")
 }

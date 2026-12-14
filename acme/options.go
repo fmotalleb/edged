@@ -13,9 +13,12 @@ import (
 	"time"
 
 	"github.com/fmotalleb/go-tools/log"
+	"github.com/go-acme/lego/v4/acme/api"
 	"github.com/go-acme/lego/v4/certcrypto"
+	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/challenge/dns01"
+	"github.com/go-acme/lego/v4/challenge/resolver"
 	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns/arvancloud"
 	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
@@ -260,8 +263,6 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 		}
 	}
 
-	m.user = user
-
 	legoCfg := lego.NewConfig(user)
 	legoCfg.CADirURL = cfg.DirectoryURL
 	legoCfg.Certificate.KeyType = options.certKeyType
@@ -275,19 +276,23 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 		}
 	}
 
-	client, err := lego.NewClient(legoCfg)
+	var accountURL string
+	if user.Registration != nil {
+		accountURL = user.Registration.URI
+	}
+	core, err := api.New(legoCfg.HTTPClient, legoCfg.UserAgent, legoCfg.CADirURL, accountURL, accountKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create lego client: %w", err)
+		return nil, fmt.Errorf("failed to create ACME client: %w", err)
 	}
 
-	m.client = client
-
-	if err = m.configureDNS01Provider(ctx, options); err != nil {
+	router, err := m.newChallengeRouter(ctx, core, options)
+	if err != nil {
 		return nil, err
 	}
+	m.certifier = certificate.NewCertifier(core, router, certificate.CertifierOptions(legoCfg.Certificate))
 
 	if options.registerAccount && user.Registration == nil {
-		err = registerUser(logger, cfg, client, options, user, userPath)
+		err = registerUser(logger, cfg, registration.NewRegistrar(core, user), options, user, userPath)
 		if err != nil {
 			return m, err
 		}
@@ -302,10 +307,10 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 	return m, nil
 }
 
-func registerUser(logger *zap.Logger, cfg config.ACMEConfig, client *lego.Client, options managerOptions, user *User, userPath string) error {
+func registerUser(logger *zap.Logger, cfg config.ACMEConfig, registrar *registration.Registrar, options managerOptions, user *User, userPath string) error {
 	logger.Info("Registering new ACME account", zap.String("email", cfg.Email))
 
-	reg, err := client.Registration.Register(registration.RegisterOptions{
+	reg, err := registrar.Register(registration.RegisterOptions{
 		TermsOfServiceAgreed: options.termsOfServiceAgreed,
 	})
 	if err != nil {
@@ -378,61 +383,60 @@ func newACMETransport(ctx context.Context, cfg config.ACMEConfig) (*http.Transpo
 	return transport, nil
 }
 
-// configureDNS01Provider instantiates every acme.dns_providers entry and
-// installs a single routed provider that dispatches each DNS-01 challenge to
-// the entry selected for the challenged domain. The first entry whose match
-// globs hit the domain wins; domains that match nobody use the first entry.
-func (m *Manager) configureDNS01Provider(ctx context.Context, options managerOptions) error {
+// Each provider gets a prober with exactly one challenge type. All probers
+// share an account and a certifier, so an order can mix HTTP and DNS names.
+func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, options managerOptions) (*challengeRouter, error) {
 	logger := log.FromContext(ctx)
-
-	cfg := m.cfg
-	if len(cfg.DNSProviders) == 0 {
-		// The config validator already rejects ACME-enabled setups without a
-		// DNS provider; remain a no-op for direct library usage.
-		return nil
+	entries := m.cfg.Challenges
+	providers := make([]challenge.Provider, len(entries))
+	for i := range entries {
+		if entries[i].Name == config.HTTPProviderName {
+			if m.httpChallenge == nil {
+				m.httpChallenge = &httpChallengeProvider{}
+			}
+			continue
+		}
+		var err error
+		providers[i], err = m.newDNS01Provider(ctx, options, &entries[i])
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	recursiveServers := resolveRecursiveNameservers(cfg.DNSProviders, options.recursiveNameservers)
-
-	entries := make([]config.DNSProviderConfig, 0, len(cfg.DNSProviders))
-	providers := make([]challenge.Provider, 0, len(cfg.DNSProviders))
-	for i := range cfg.DNSProviders {
-		p := &cfg.DNSProviders[i]
-
-		provider, err := m.newDNS01Provider(ctx, options, p)
-		if err != nil {
-			return err
+	timeouts := dnsTimeouts(providers)
+	nameservers := resolveRecursiveNameservers(entries, options.recursiveNameservers)
+	router := &challengeRouter{entries: entries}
+	for i, p := range entries {
+		solvers := resolver.NewSolversManager(core)
+		var err error
+		if p.Name == config.HTTPProviderName {
+			err = solvers.SetHTTP01Provider(m.httpChallenge)
+		} else {
+			provider := timedDNSProvider{Provider: providers[i], propagationTiming: timeouts}
+			err = solvers.SetDNS01Provider(provider, dns01.AddRecursiveNameservers(nameservers))
 		}
-
-		logger.Info("Configured ACME DNS-01 challenge provider",
+		if err != nil {
+			return nil, fmt.Errorf("failed to configure ACME provider %q: %w", p.Name, err)
+		}
+		router.probers = append(router.probers, resolver.NewProber(solvers))
+		logger.Info("Configured ACME challenge provider",
 			zap.String("provider", p.Name),
 			zap.Strings("match", p.Match),
 			zap.Bool("default", i == 0))
-
-		entries = append(entries, *p)
-		providers = append(providers, provider)
 	}
-
-	if err := m.client.Challenge.SetDNS01Provider(
-		newRoutedDNSProvider(entries, providers),
-		dns01.AddRecursiveNameservers(dns01.ParseNameservers(recursiveServers)),
-	); err != nil {
-		return fmt.Errorf("failed to set DNS-01 provider: %w", err)
-	}
-
-	return nil
+	return router, nil
 }
 
 // resolveRecursiveNameservers picks the nameservers used to verify TXT
 // propagation: an explicit option wins, then the first provider entry that
 // configures its own list, then the public defaults.
-func resolveRecursiveNameservers(providers []config.DNSProviderConfig, override []string) []string {
+func resolveRecursiveNameservers(providers []config.ChallengeConfig, override []string) []string {
 	if len(override) > 0 {
 		return override
 	}
 
 	for i := range providers {
-		if len(providers[i].RecursiveNameservers) > 0 {
+		if providers[i].Name != config.HTTPProviderName && len(providers[i].RecursiveNameservers) > 0 {
 			return providers[i].RecursiveNameservers
 		}
 	}
@@ -444,7 +448,7 @@ func resolveRecursiveNameservers(providers []config.DNSProviderConfig, override 
 func (m *Manager) newDNS01Provider(
 	ctx context.Context,
 	options managerOptions,
-	p *config.DNSProviderConfig,
+	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(p.Name)) {
 	case "arvancloud":
@@ -459,11 +463,11 @@ func (m *Manager) newDNS01Provider(
 }
 
 // newArvanCloudDNS01Provider builds the ArvanCloud challenge provider for
-// one acme.dns_providers entry.
+// one acme.challenges entry.
 func (m *Manager) newArvanCloudDNS01Provider(
 	ctx context.Context,
 	options managerOptions,
-	p *config.DNSProviderConfig,
+	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	logger := log.FromContext(ctx)
 
@@ -512,11 +516,11 @@ func (m *Manager) newArvanCloudDNS01Provider(
 }
 
 // newCloudflareDNS01Provider builds the Cloudflare challenge provider for
-// one acme.dns_providers entry.
+// one acme.challenges entry.
 func (m *Manager) newCloudflareDNS01Provider(
 	ctx context.Context,
 	options managerOptions,
-	p *config.DNSProviderConfig,
+	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	logger := log.FromContext(ctx)
 

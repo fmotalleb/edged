@@ -21,7 +21,6 @@ import (
 	"github.com/fmotalleb/go-tools/constants"
 	"github.com/fmotalleb/go-tools/log"
 	"github.com/go-acme/lego/v4/certificate"
-	"github.com/go-acme/lego/v4/lego"
 	"go.uber.org/zap"
 
 	"github.com/fmotalleb/edged/config"
@@ -31,14 +30,14 @@ var defaultRecursiveNS = []string{"8.8.8.8:53", "1.1.1.1:53"}
 
 // Manager handles automatic TLS certificate acquisition, renewal, and serving via Lego and Let's Encrypt.
 type Manager struct {
-	cfg       config.ACMEConfig
-	client    *lego.Client
-	user      *User
-	certs     map[string]*tls.Certificate // Map from domain name / wildcard pattern to TLS cert
-	certMeta  map[string]time.Time        // Map from domain name to expiration time
-	mu        sync.RWMutex
-	obtainMu  sync.Mutex // Mutex to prevent duplicate concurrent obtain requests
-	transport *http.Transport
+	cfg           config.ACMEConfig
+	certifier     *certificate.Certifier
+	httpChallenge *httpChallengeProvider
+	certs         map[string]*tls.Certificate // Map from domain name / wildcard pattern to TLS cert
+	certMeta      map[string]time.Time        // Map from domain name to expiration time
+	mu            sync.RWMutex
+	obtainMu      sync.Mutex // Mutex to prevent duplicate concurrent obtain requests
+	transport     *http.Transport
 }
 
 // GetCertificate is the callback for tls.Config.GetCertificate during TLS handshakes.
@@ -136,7 +135,7 @@ func (m *Manager) obtainCertificate(ctx context.Context, domains []string) error
 		Bundle:  true,
 	}
 
-	certificates, err := m.client.Certificate.Obtain(request)
+	certificates, err := m.certifier.Obtain(request)
 	if err != nil {
 		return fmt.Errorf("failed to obtain certificate for %v: %w", domains, err)
 	}
