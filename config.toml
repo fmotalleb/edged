@@ -1,0 +1,114 @@
+default_upstream_socks5_proxy = ""
+
+[[listeners]]
+name = "http-listener"
+address = "0.0.0.0:80"
+protocol = "http"
+redirect_to_https = true
+
+[[listeners.routes]]
+host = "example.com"
+path_prefix = "/"
+upstream = "http://127.0.0.1:8080"
+
+[[listeners]]
+name = "https-listener"
+address = "0.0.0.0:443"
+protocol = "https"
+upstream_socks5_proxy = ""
+
+[listeners.tls]
+enabled = true
+use_acme = true
+domains = [
+    "cdn.example.org",
+    "*.cdn.example.org",
+    "public.example.net",
+]
+
+[[listeners.routes]]
+host = "example.com"
+path_prefix = "/"
+upstream = "http://127.0.0.1:8080"
+strip_prefix = false
+timeout = "30s"
+dialer_timeout = "30s"
+dialer_keepalive = "30s"
+force_attempt_http2 = true
+max_idle_conns = 100
+idle_conn_timeout = "90s"
+tls_handshake_timeout = "10s"
+expect_continue_timeout = "1s"
+
+[listeners.routes.custom_headers]
+X-Proxy-Engine = "Go-Advanced-Proxy"
+
+[[listeners.routes]]
+host = "google.com"
+upstream = "https://142.251.38.14:443"
+no_tls_termination = true
+passthrough_idle_timeout = "30s"
+
+[[listeners.routes]]
+host = "api.example.com"
+path_prefix = "/v1"
+upstream = "https://api.internal.example:443"
+strip_prefix = false
+timeout = "60s"
+
+[[listeners.routes]]
+host = "*.example.com"
+path_prefix = "/"
+upstream = "http://10.0.0.10:8081"
+strip_prefix = false
+timeout = "30s"
+upstream_socks5_proxy = "socks5://127.0.0.1:1080"
+
+[[listeners.routes]]
+host = "*.cdn.example.org"
+path_prefix = "/"
+upstream = "http://10.0.0.50:80"
+upstream_socks5_proxy = "socks5://127.0.0.1:1080"
+
+[acme]
+email = "admin@example.com"
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+socks5_proxy = "socks5://127.0.0.1:2080"
+storage_path = "./acme_storage"
+renew_before_days = 30
+check_interval_hours = 24
+
+[[acme.challenges]]
+name = "arvancloud"
+use_socks5 = false
+recursive_nameservers = [
+    "8.8.8.8:53",
+    "1.1.1.1:53",
+]
+
+[acme.challenges.arvancloud]
+api_key = "apikey xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+propagation_timeout = 120
+polling_interval = 2
+ttl = 600
+
+[[acme.challenges]]
+name = "cloudflare"
+match = [
+    "example.com",
+    "*.example.com",
+]
+use_socks5 = false
+
+[acme.challenges.cloudflare]
+api_token = "your_cloudflare_dns_api_token_here"
+zone_token = ""
+auth_email = ""
+auth_key = ""
+propagation_timeout = 120
+polling_interval = 2
+ttl = 300
+
+[[acme.challenges]]
+type = "http-01"
+match = ["public.example.net"]
