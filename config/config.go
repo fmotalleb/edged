@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +15,6 @@ import (
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-playground/validator/v10"
 	"go.uber.org/zap"
-	"gopkg.in/yaml.v3"
 )
 
 // validate is the shared validator instance with custom validations registered.
@@ -290,35 +288,28 @@ func validateDNSProvider(sl validator.StructLevel, p ChallengeConfig, ns string,
 	}
 }
 
-// Load reads and parses a configuration file from path.
+// Load merges configuration files and their includes before decoding and validating them.
 func Load(ctx context.Context, path string) (*Config, error) {
 	logger := log.FromContext(ctx)
 	logger.Info("Loading configuration file", zap.String("path", path))
 
-	var (
-		err    error
-		cfgMap map[string]any
-		cfg    Config
-	)
+	raw, err := toolconfig.ReadAndMergeConfig(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("read and merge config %q: %w", path, err)
+	}
+	// The reader returns an empty map when no files match or all reads fail.
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("no configuration loaded from %q", path)
+	}
 
-	if cfgMap, err = toolconfig.ReadAndMergeConfig(ctx, path); err != nil {
-		logger.Debug("toolconfig.Load returned error, falling back to direct YAML unmarshal", zap.Error(err))
-		// #nosec G304 -- This variable is loaded from config.
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil, fmt.Errorf("failed to read config file %s: %w", path, readErr)
-		}
-		if err = yaml.Unmarshal(data, &cfg); err != nil {
-			return nil, fmt.Errorf("failed to parse config: %w", err)
-		}
+	var cfg Config
+	if err := decoder.Decode(&cfg, raw); err != nil {
+		return nil, fmt.Errorf("decode config %q: %w", path, err)
 	}
-	if err = decoder.Decode(&cfg, cfgMap); err != nil {
-		return nil, fmt.Errorf("failed to parse config object: %w", err)
-	}
-	if err = cfg.setDefaults(ctx); err != nil {
+	if err := cfg.setDefaults(ctx); err != nil {
 		return nil, fmt.Errorf("failed to apply configuration defaults: %w", err)
 	}
-	if err = cfg.validate(ctx); err != nil {
+	if err := cfg.validate(ctx); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
 

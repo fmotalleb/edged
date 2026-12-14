@@ -134,7 +134,7 @@ func runServer(ctx context.Context) error {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVarP(&configPath, "config", "c", "config.yaml", "Path to YAML configuration file")
+	rootCmd.PersistentFlags().StringVarP(&configPath, "config", "c", "config.yaml", "Configuration file path or glob pattern")
 	rootCmd.PersistentFlags().BoolVarP(&testConfig, "test", "t", false, "Validate configuration file and exit")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose logging")
 }

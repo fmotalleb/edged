@@ -1,17 +1,12 @@
 package config_test
 
 import (
-	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alecthomas/assert/v2"
 	"github.com/go-acme/lego/v4/challenge"
-
-	"github.com/fmotalleb/edged/config"
 )
 
 // acmeListenerYAML is an ACME-enabled listener requesting a wildcard certificate.
@@ -30,18 +25,6 @@ listeners:
 acme:
   email: "admin@example.com"
 `
-
-// loadConfig writes YAML to a temp file and loads it through config.Load.
-func loadConfig(t *testing.T, yaml string) (*config.Config, error) {
-	t.Helper()
-
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
-		t.Fatalf("failed to write test config: %v", err)
-	}
-
-	return config.Load(context.Background(), path)
-}
 
 func TestLoadWithPerDomainChallenges(t *testing.T) {
 	cfg, err := loadConfig(t, acmeListenerYAML+`

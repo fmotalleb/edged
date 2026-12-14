@@ -43,7 +43,7 @@
 5. **Modern Go Tools Integration (`fmotalleb/go-tools`) & Cobra CLI**:
    - **Cobra CLI**: Powerful command-line interface with persistent flags and subcommands (`edged run`, `edged validate`).
    - **Context-Scoped Zap Logging**: Uses `github.com/fmotalleb/go-tools/log` to retrieve structured `*zap.Logger` instances directly from `context.Context`.
-   - **Strict Mapstructure Parsing**: Uses `github.com/fmotalleb/go-tools/config` with comprehensive `mapstructure:"..."` struct tags to ensure type-safe configuration decoding.
+   - **Configuration loading** uses `github.com/fmotalleb/go-tools/config` to merge files and `go-tools/decoder` to decode the result before applying defaults and validation.
 
 ---
 
@@ -73,6 +73,10 @@
 ---
 
 ## ⚙️ Configuration Structure (`config.yaml`)
+
+Pass a file or quoted glob to `--config`. To split a configuration across files, add a top-level `include` list such as `include: ["listeners/*.yaml"]`. Relative patterns resolve from the process working directory. The file extension selects the format, so a YAML file can include JSON files.
+
+The reader logs and skips files it cannot read or parse. Both `edged validate` and `edged --test` check the merged result, which can pass validation even if the reader skipped a file.
 
 ```yaml
 # Global default SOCKS5 proxy for connecting to upstream backends.
@@ -352,9 +356,10 @@ Available Commands:
   validate    Validate configuration file syntax and structure, then exit
 
 Flags:
-  -c, --config string   Path to YAML configuration file (default "config.yaml")
+  -c, --config string   Configuration file path or glob pattern (default "config.yaml")
   -h, --help            help for edged
-  -v, --validate        Validate configuration file and exit
+  -t, --test            Validate configuration file and exit
+  -v, --verbose         Verbose logging
 ```
 
 ---
