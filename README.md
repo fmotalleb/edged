@@ -30,17 +30,17 @@
    - Set `type: http-01` in an `acme.challenges` entry to serve HTTP-01 for selected hostnames. HTTP and DNS entries share the same ordered `match` patterns.
    - Automatically generates wildcard certificates (`*.example.com`) without manual intervention.
 
-6. **TLS Passthrough / No TLS Termination (`no_tls_termination`)**:
+5. **TLS Passthrough / No TLS Termination (`no_tls_termination`)**:
    - Routes can be configured with `no_tls_termination: true` to forward raw encrypted TLS traffic to the upstream server without decrypting it at the proxy.
    - The proxy inspects the TLS ClientHello (SNI) to determine the correct route, then pipes the raw bytes directly to the upstream — preserving end-to-end encryption.
    - Both TLS-terminated and TLS-passthrough routes can coexist on the same listener port.
 
-7. **HAProxy PROXY Protocol v1/v2 Support**:
+6. **HAProxy PROXY Protocol v1/v2 Support**:
    - **Inbound**: When `proxy_protocol` is set to `"1"` or `"2"` on a listener, the proxy parses PROXY protocol headers from upstream load balancers (HAProxy, AWS NLB, etc.) to extract the real client IP.
    - **Outbound**: When `proxy_protocol` is set to `"1"` or `"2"` on a TLS passthrough route, a PROXY protocol header is sent to the upstream server before piping application data.
    - **Header-based IP resolution**: For HTTP/HTTPS handlers, the proxy resolves the real client IP from trusted headers (`CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP`, `X-Forwarded-For`) with fallback to `RemoteAddr`. Header-based IP overrides PROXY protocol addresses when both are present.
 
-5. **Modern Go Tools Integration (`fmotalleb/go-tools`) & Cobra CLI**:
+7. **Modern Go Tools Integration (`fmotalleb/go-tools`) & Cobra CLI**:
    - **Cobra CLI**: Powerful command-line interface with persistent flags and subcommands (`edged run`, `edged validate`).
    - **Context-Scoped Zap Logging**: Uses `github.com/fmotalleb/go-tools/log` to retrieve structured `*zap.Logger` instances directly from `context.Context`.
    - **Configuration loading** uses `github.com/fmotalleb/go-tools/config` to merge files and `go-tools/decoder` to decode the result before applying defaults and validation.
@@ -346,6 +346,7 @@ make run
 ### 2. Cobra CLI Usage
 
 `edged` provides clean command-line flags and subcommands:
+
 ```text
 Usage:
   edged [command] [flags]
