@@ -9,9 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,111 +20,83 @@ import (
 	"github.com/fmotalleb/go-tools/log"
 	"github.com/go-acme/lego/v4/certificate"
 	"go.uber.org/zap"
-
-	"github.com/fmotalleb/edged/config"
 )
 
 var defaultRecursiveNS = []string{"8.8.8.8:53", "1.1.1.1:53"}
 
 // Manager handles automatic TLS certificate acquisition, renewal, and serving via Lego and Let's Encrypt.
 type Manager struct {
-	cfg           config.ACMEConfig
+	managerOptions
 	certifier     *certificate.Certifier
 	httpChallenge *httpChallengeProvider
 	certs         map[string]*tls.Certificate // Map from domain name / wildcard pattern to TLS cert
-	certMeta      map[string]time.Time        // Map from domain name to expiration time
 	mu            sync.RWMutex
 	obtainMu      sync.Mutex // Mutex to prevent duplicate concurrent obtain requests
-	transport     *http.Transport
 }
 
-// GetCertificate is the callback for tls.Config.GetCertificate during TLS handshakes.
+// GetCertificate looks up an exact name, then a single-label wildcard.
+// A nil result lets the listener serve its ephemeral certificate.
 func (m *Manager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	serverName := strings.ToLower(strings.TrimSpace(hello.ServerName))
-	if serverName == "" {
-		m.mu.RLock()
-		for _, cert := range m.certs {
-			m.mu.RUnlock()
-			return cert, nil
-		}
-		m.mu.RUnlock()
-		return nil, errors.New("no SNI provided and no default TLS certificate available")
-	}
-
+	name := strings.ToLower(strings.TrimSpace(hello.ServerName))
 	m.mu.RLock()
-	if cert, ok := m.certs[serverName]; ok {
-		m.mu.RUnlock()
+	defer m.mu.RUnlock()
+
+	now := time.Now()
+	if cert := m.certs[name]; validAt(cert, now) {
 		return cert, nil
 	}
-
-	parts := strings.Split(serverName, ".")
-	if len(parts) >= 2 {
-		wildcardName := "*." + strings.Join(parts[1:], ".")
-		if cert, ok := m.certs[wildcardName]; ok {
-			m.mu.RUnlock()
+	if _, suffix, ok := strings.Cut(name, "."); ok {
+		if cert := m.certs["*."+suffix]; validAt(cert, now) {
 			return cert, nil
 		}
 	}
-	m.mu.RUnlock()
-
-	return nil, fmt.Errorf("no TLS certificate configured or loaded for domain: %s", serverName)
+	return nil, nil
 }
 
-// EnsureDomains checks that all specified domains have valid certificates, obtaining them if needed.
+// Go populates Leaf for both tls.LoadX509KeyPair and tls.X509KeyPair.
+func validAt(cert *tls.Certificate, now time.Time) bool {
+	return cert != nil && !now.Before(cert.Leaf.NotBefore) && now.Before(cert.Leaf.NotAfter)
+}
+
+// EnsureDomains serializes orders without blocking TLS handshakes on ACME.
 func (m *Manager) EnsureDomains(ctx context.Context, domains []string) error {
-	if len(domains) == 0 {
-		return nil
-	}
-
-	logger := log.FromContext(ctx)
-	var missingOrExpiring []string
-	m.mu.RLock()
-	for _, domain := range domains {
-		domain = strings.ToLower(strings.TrimSpace(domain))
-		exp, exists := m.certMeta[domain]
-		if !exists {
-			missingOrExpiring = append(missingOrExpiring, domain)
-			continue
-		}
-		daysLeft := time.Until(exp).Hours() / 24.0
-		if daysLeft < float64(m.cfg.RenewBeforeDays) {
-			logger.Info("Certificate is nearing expiration, marking for renewal",
-				zap.String("domain", domain),
-				zap.Float64("days_left", daysLeft),
-				zap.Int("threshold_days", m.cfg.RenewBeforeDays))
-			missingOrExpiring = append(missingOrExpiring, domain)
-		}
-	}
-	m.mu.RUnlock()
-
-	if len(missingOrExpiring) == 0 {
-		return nil
-	}
-
-	return m.obtainCertificate(ctx, domains)
-}
-
-// obtainCertificate requests a new or renewed certificate from Let's Encrypt for the domain bundle.
-func (m *Manager) obtainCertificate(ctx context.Context, domains []string) error {
 	m.obtainMu.Lock()
 	defer m.obtainMu.Unlock()
 
-	logger := log.FromContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.needsCertificate(domains) {
+		return nil
+	}
+	return m.obtainCertificate(ctx, domains)
+}
 
-	needsObtain := false
+func (m *Manager) needsCertificate(domains []string) bool {
 	m.mu.RLock()
-	for _, d := range domains {
-		d = strings.ToLower(strings.TrimSpace(d))
-		exp, exists := m.certMeta[d]
-		if !exists || time.Until(exp).Hours()/24.0 < float64(m.cfg.RenewBeforeDays) {
-			needsObtain = true
-			break
+	defer m.mu.RUnlock()
+
+	now := time.Now()
+	renewBefore := now.Add(time.Duration(m.cfg.RenewBeforeDays) * constants.Day)
+	for _, domain := range domains {
+		cert := m.certs[strings.ToLower(strings.TrimSpace(domain))]
+		if !validAt(cert, now) || cert.Leaf.NotAfter.Before(renewBefore) {
+			return true
 		}
 	}
-	m.mu.RUnlock()
+	return false
+}
 
-	if !needsObtain {
-		return nil
+// obtainCertificate requests a new or renewed certificate for the domain bundle.
+func (m *Manager) obtainCertificate(ctx context.Context, domains []string) error {
+	logger := log.FromContext(ctx)
+	if m.certifier == nil {
+		if err := m.initCertifier(ctx); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	logger.Info("Requesting certificate via Let's Encrypt", zap.Strings("domains", domains))
@@ -158,29 +128,18 @@ func (m *Manager) obtainCertificate(ctx context.Context, domains []string) error
 		return fmt.Errorf("failed to parse X509 key pair: %w", err)
 	}
 
-	var expTime time.Time
-	if len(tlsCert.Certificate) > 0 {
-		x509Cert, err := x509.ParseCertificate(tlsCert.Certificate[0])
-		if err == nil {
-			expTime = x509Cert.NotAfter
-		}
-	}
-	if expTime.IsZero() {
-		expTime = time.Now().AddDate(0, 3, 0)
-	}
-
 	m.mu.Lock()
 	for _, d := range domains {
 		dLower := strings.ToLower(strings.TrimSpace(d))
 		m.certs[dLower] = &tlsCert
-		m.certMeta[dLower] = expTime
 	}
 	m.mu.Unlock()
 
 	return nil
 }
 
-// StartRenewalDaemon starts a background goroutine that periodically checks and renews certificates.
+// StartRenewalDaemon checks certificates immediately in the background and
+// repeats at the configured interval, including after a failed first attempt.
 func (m *Manager) StartRenewalDaemon(ctx context.Context, domains []string) {
 	interval := time.Duration(m.cfg.CheckIntervalHours) * time.Hour
 	if interval <= 0 {
@@ -188,18 +147,17 @@ func (m *Manager) StartRenewalDaemon(ctx context.Context, domains []string) {
 	}
 
 	logger := log.FromContext(ctx)
-	ticker := time.NewTicker(interval)
 	go func() {
-		for {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			if err := m.EnsureDomains(ctx, domains); err != nil {
+				logger.Warn("Failed to acquire or renew certificates", zap.Error(err))
+			}
 			select {
 			case <-ctx.Done():
-				ticker.Stop()
 				return
 			case <-ticker.C:
-				logger.Info("Running scheduled certificate renewal check", zap.Strings("domains", domains))
-				if err := m.EnsureDomains(ctx, domains); err != nil {
-					logger.Error("Error during scheduled certificate renewal check", zap.Error(err))
-				}
 			}
 		}
 	}()
@@ -235,16 +193,7 @@ func (m *Manager) loadCertificatesFromDisk(ctx context.Context) error {
 			continue
 		}
 
-		var expTime time.Time
-		var dnsNames []string
-		if len(tlsCert.Certificate) > 0 {
-			x509Cert, err := x509.ParseCertificate(tlsCert.Certificate[0])
-			if err == nil {
-				expTime = x509Cert.NotAfter
-				dnsNames = x509Cert.DNSNames
-			}
-		}
-
+		dnsNames := tlsCert.Leaf.DNSNames
 		if len(dnsNames) == 0 {
 			domain := strings.ReplaceAll(baseName, "_wildcard", "*")
 			dnsNames = []string{domain}
@@ -254,8 +203,7 @@ func (m *Manager) loadCertificatesFromDisk(ctx context.Context) error {
 		for _, d := range dnsNames {
 			dLower := strings.ToLower(strings.TrimSpace(d))
 			m.certs[dLower] = &tlsCert
-			m.certMeta[dLower] = expTime
-			logger.Info("Loaded certificate from disk", zap.String("domain", dLower), zap.Time("expires", expTime))
+			logger.Info("Loaded certificate from disk", zap.String("domain", dLower), zap.Time("expires", tlsCert.Leaf.NotAfter))
 		}
 		m.mu.Unlock()
 	}

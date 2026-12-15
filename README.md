@@ -20,7 +20,7 @@
 
 3. **Automated TLS Handling via Let's Encrypt (ACME v2)**:
    - Uses `github.com/go-acme/lego/v4` for reliable ACME v2 communication.
-   - **On-Demand & Startup Acquisition**: Validates and acquires missing certificates on boot and during TLS handshakes without blocking active traffic.
+   - **Background acquisition** starts after the listeners open. TLS handshakes use cached certificates or an in-memory self-signed fallback while ACME runs.
    - **Background Renewal Daemon**: Automatically checks and renews certificates when they enter the renewal window (default: 30 days remaining).
    - **Disk & Memory Caching**: Persists certificates and ECDSA account keys securely to disk (`acme_storage/`).
 
@@ -173,6 +173,37 @@ acme:
     - type: "http-01"
       match:
         - "public.example.net"
+```
+
+---
+
+## TLS startup and fallback certificates
+
+Edged loads cached ACME certificates from disk, opens the HTTP and HTTPS listeners, then checks for missing or expiring certificates in the background. If the CA is unavailable, edged keeps serving and retries at the next `acme.check_interval_hours` check (24 hours by default).
+
+For each new TLS handshake, an ACME listener looks for a currently valid exact name, then a single-label wildcard. If neither matches or the client omits SNI, edged serves a shared self-signed ECDSA P-256 certificate. New handshakes pick up issued certificates immediately. **Clients that require a trusted CA will reject the self-signed fallback.**
+
+Edged creates the fallback and its private key in memory at HTTPS startup and replaces them on the first use after expiry. Static TLS listeners use their configured key pair when available. If the files are missing, they use the fallback until restart. Malformed or mismatched files still cause a startup error. TLS passthrough routes continue to use the upstream certificate.
+
+The optional top-level `ephemeral_certificate` section accepts the following settings. Explicit, nonzero file values take precedence over environment variables. Use comma-separated lists in the environment.
+
+| Config field | Environment variable | Default |
+| :--- | :--- | :--- |
+| `common_name` | `EPHEMERAL_CERT_COMMON_NAME` | `edged` |
+| `organization` | `EPHEMERAL_CERT_ORGANIZATION` | `edged` |
+| `dns_names` | `EPHEMERAL_CERT_DNS_NAMES` | Configured ACME domains, or the common name if there are none |
+| `ip_addresses` | `EPHEMERAL_CERT_IP_ADDRESSES` | Empty |
+| `validity` | `EPHEMERAL_CERT_VALIDITY` | `24h` (Go duration, minimum `1s`) |
+
+Setting either name list replaces the automatic subject alternative names. All clients receiving the fallback can see those names. To limit the names to a specific host and address, use a configuration like this one.
+
+```yaml
+ephemeral_certificate:
+  common_name: "edge.example.org"
+  organization: "Example"
+  dns_names: ["edge.example.org"]
+  ip_addresses: ["127.0.0.1", "::1"]
+  validity: "12h"
 ```
 
 ---

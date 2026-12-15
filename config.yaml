@@ -9,6 +9,16 @@
 # Format: "socks5://[user:password@]host:port" (e.g., "socks5://127.0.0.1:1080")
 default_upstream_socks5_proxy: ""
 
+# Optional in-memory, self-signed fallback for HTTPS. Leave settings unset
+# to use EPHEMERAL_CERT_* or the built-in defaults. Without explicit SANs,
+# the fallback lists the ACME domains or, if none, the common name.
+# ephemeral_certificate:
+#   common_name: "edged"
+#   organization: "edged"
+#   dns_names: ["edge.example.org", "*.edge.example.org"]
+#   ip_addresses: ["127.0.0.1", "::1"]
+#   validity: "24h"
+
 listeners:
   # HTTP Listener (Port 80)
   # Commonly used to redirect all HTTP traffic to HTTPS, or serve plain HTTP backends.

@@ -75,3 +75,51 @@ func writeConfigFile(t *testing.T, path, body string) {
 	assert.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	assert.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 }
+
+func TestEphemeralCertificateDefaults(t *testing.T) {
+	for _, name := range []string{"COMMON_NAME", "ORGANIZATION", "DNS_NAMES", "IP_ADDRESSES", "VALIDITY"} {
+		t.Setenv("EPHEMERAL_CERT_"+name, "")
+	}
+	cfg, err := loadConfig(t, acmeListenerYAML+`
+  challenges:
+    - name: cloudflare
+      cloudflare: {api_token: test-token}
+`)
+	assert.NoError(t, err)
+	cert := cfg.EphemeralCertificate
+	assert.Equal(t, "edged", cert.CommonName)
+	assert.Equal(t, 24*time.Hour, cert.Validity)
+	assert.Equal(t, cfg.GetAllACMEDomains(), cert.DNSNames)
+}
+
+func TestEphemeralCertificateConfigAndEnvironment(t *testing.T) {
+	t.Setenv("EPHEMERAL_CERT_COMMON_NAME", "test.example")
+	t.Setenv("EPHEMERAL_CERT_ORGANIZATION", "Example")
+	t.Setenv("EPHEMERAL_CERT_DNS_NAMES", "test.example, *.test.example")
+	t.Setenv("EPHEMERAL_CERT_IP_ADDRESSES", "127.0.0.1, ::1")
+	t.Setenv("EPHEMERAL_CERT_VALIDITY", "2h")
+	const listener = `listeners: [{address: ":443", tls: {enabled: true}}]
+`
+	cfg, err := loadConfig(t, listener)
+	assert.NoError(t, err)
+	assert.Equal(t, config.EphemeralCertificateConfig{
+		CommonName: "test.example", Organization: "Example", Validity: 2 * time.Hour,
+		DNSNames: []string{"test.example", "*.test.example"}, IPAddresses: []string{"127.0.0.1", "::1"},
+	}, cfg.EphemeralCertificate)
+
+	cfg, err = loadConfig(t, listener+`ephemeral_certificate:
+  common_name: configured.example
+  dns_names: [configured.example]
+  validity: 15m
+`)
+	assert.NoError(t, err)
+	assert.Equal(t, "configured.example", cfg.EphemeralCertificate.CommonName)
+	assert.Equal(t, []string{"configured.example"}, cfg.EphemeralCertificate.DNSNames)
+	assert.Equal(t, 15*time.Minute, cfg.EphemeralCertificate.Validity)
+	assert.Equal(t, "Example", cfg.EphemeralCertificate.Organization)
+
+	for _, invalid := range []string{"validity: -1h", "ip_addresses: [bogus]"} {
+		_, err = loadConfig(t, listener+"ephemeral_certificate: {"+invalid+"}")
+		assert.Error(t, err)
+	}
+}

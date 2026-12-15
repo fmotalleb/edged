@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"slices"
 	"syscall"
 	"time"
 
@@ -70,46 +69,10 @@ func runServer(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Initialize ACME Let's Encrypt Manager if ACME TLS is configured
-	var acmeMgr *acme.Manager
-	acmeDomains := cfg.GetAllACMEDomains()
-	if len(acmeDomains) > 0 {
-		logger.Info("Initializing ACME Let's Encrypt Manager", zap.Strings("domains", acmeDomains))
-		acmeMgr, err = acme.NewManager(
-			ctx,
-			acme.WithConfig(cfg.ACME),
-		)
-		if err != nil {
-			logger.Fatal("Failed to initialize ACME Manager", zap.Error(err))
-			return err
-		}
-	} else {
-		logger.Info("No ACME TLS domains configured. Running with manual certificates or plain HTTP only.")
-	}
-
-	srv := proxy.NewServer(cfg, acmeMgr)
-	startRemaining := srv.Start
-	if slices.ContainsFunc(acmeDomains, cfg.ACME.UsesHTTP01) {
-		if err := srv.StartHTTP(ctx); err != nil {
-			return fmt.Errorf("start HTTP listeners for HTTP-01: %w", err)
-		}
-		startRemaining = srv.StartHTTPS
-	}
-
-	if acmeMgr != nil {
-		logger.Info("Verifying TLS certificates for configured domains...")
-		if err := acmeMgr.EnsureDomains(ctx, acmeDomains); err != nil {
-			logger.Warn("Warning during certificate verification/acquisition", zap.Error(err))
-		}
-
-		acmeMgr.StartRenewalDaemon(ctx, acmeDomains)
-	}
-
-	if err := startRemaining(ctx); err != nil {
-		logger.Fatal("Failed to start server listeners", zap.Error(err))
+	srv, err := startServer(ctx, cfg)
+	if err != nil {
 		return err
 	}
-
 	logger.Info("edged Golang Reverse Proxy started successfully. Press Ctrl+C to stop.")
 
 	// Wait for OS shutdown signals
@@ -131,6 +94,32 @@ func runServer(ctx context.Context) error {
 	}
 	logger.Info("Graceful shutdown completed cleanly.")
 	return nil
+}
+
+func startServer(ctx context.Context, cfg *config.Config) (*proxy.Server, error) {
+	logger := log.FromContext(ctx)
+	var acmeMgr *acme.Manager
+	acmeDomains := cfg.GetAllACMEDomains()
+	if len(acmeDomains) > 0 {
+		logger.Info("Initializing ACME Let's Encrypt Manager", zap.Strings("domains", acmeDomains))
+		var err error
+		acmeMgr, err = acme.NewManagerFromConfig(ctx, cfg.ACME)
+		if err != nil {
+			return nil, fmt.Errorf("initialize ACME manager: %w", err)
+		}
+	} else {
+		logger.Info("No ACME TLS domains configured. Running with local certificates or plain HTTP.")
+	}
+
+	srv := proxy.NewServer(cfg, acmeMgr)
+	if err := srv.Start(ctx); err != nil {
+		return nil, fmt.Errorf("start server listeners: %w", err)
+	}
+	if acmeMgr != nil {
+		acmeMgr.StartRenewalDaemon(ctx, acmeDomains)
+	}
+
+	return srv, nil
 }
 
 func init() {

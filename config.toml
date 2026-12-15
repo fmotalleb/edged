@@ -1,5 +1,13 @@
 default_upstream_socks5_proxy = ""
 
+# Optional in-memory HTTPS fallback. Unset values use EPHEMERAL_CERT_* or defaults.
+# [ephemeral_certificate]
+# common_name = "edged"
+# organization = "edged"
+# dns_names = ["edge.example.org", "*.edge.example.org"]
+# ip_addresses = ["127.0.0.1", "::1"]
+# validity = "24h"
+
 [[listeners]]
 name = "http-listener"
 address = "0.0.0.0:80"

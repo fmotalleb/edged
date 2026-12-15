@@ -60,11 +60,14 @@ func TestChallengeRouterWildcardUsingHTTP(t *testing.T) {
 }
 
 func TestChallengeRouterRequiresSelectedChallengeType(t *testing.T) {
-	m := &Manager{cfg: config.ACMEConfig{Challenges: []config.ChallengeConfig{
-		{Name: "cloudflare", Cloudflare: config.CloudflareConfig{APIToken: "test-token"}},
-		{Type: challenge.HTTP01, Name: "arvancloud", Match: []string{"www.example.org"}},
-	}}}
-	router, err := m.newChallengeRouter(t.Context(), nil, defaultManagerOptions())
+	m, err := NewManager(t.Context(), WithStoragePath(t.TempDir()), WithConfigFunc(func(cfg *config.ACMEConfig) {
+		cfg.Challenges = []config.ChallengeConfig{
+			{Name: "cloudflare", Cloudflare: config.CloudflareConfig{APIToken: "test-token"}},
+			{Type: challenge.HTTP01, Name: "arvancloud", Match: []string{"www.example.org"}},
+		}
+	}))
+	assert.NoError(t, err)
+	router, err := m.newChallengeRouter(t.Context(), nil)
 	assert.NoError(t, err)
 
 	// If a CA offers only the other challenge, neither entry may use it.

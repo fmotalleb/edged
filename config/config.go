@@ -28,9 +28,19 @@ var validate = func() *validator.Validate {
 
 // Config represents the top-level configuration structure.
 type Config struct {
-	DefaultUpstreamSOCKS5Proxy string           `yaml:"default_upstream_socks5_proxy" mapstructure:"default_upstream_socks5_proxy"`
-	Listeners                  []ListenerConfig `yaml:"listeners" mapstructure:"listeners" validate:"required,min=1,dive"`
-	ACME                       ACMEConfig       `yaml:"acme" mapstructure:"acme"`
+	DefaultUpstreamSOCKS5Proxy string                     `yaml:"default_upstream_socks5_proxy" mapstructure:"default_upstream_socks5_proxy"`
+	Listeners                  []ListenerConfig           `yaml:"listeners" mapstructure:"listeners" validate:"required,min=1,dive"`
+	ACME                       ACMEConfig                 `yaml:"acme" mapstructure:"acme"`
+	EphemeralCertificate       EphemeralCertificateConfig `yaml:"ephemeral_certificate" mapstructure:"ephemeral_certificate" env_prefix:"EPHEMERAL_CERT"`
+}
+
+// EphemeralCertificateConfig describes the in-memory, self-signed TLS fallback.
+type EphemeralCertificateConfig struct {
+	CommonName   string        `yaml:"common_name" mapstructure:"common_name" env:"COMMON_NAME" default:"edged"`
+	Organization string        `yaml:"organization" mapstructure:"organization" env:"ORGANIZATION" default:"edged"`
+	DNSNames     []string      `yaml:"dns_names" mapstructure:"dns_names" env:"DNS_NAMES" validate:"dive,required,ascii"`
+	IPAddresses  []string      `yaml:"ip_addresses" mapstructure:"ip_addresses" env:"IP_ADDRESSES" validate:"dive,ip"`
+	Validity     time.Duration `yaml:"validity" mapstructure:"validity" env:"VALIDITY" default:"24h" validate:"gte=1s"`
 }
 
 // ListenerConfig defines a network listener (e.g., HTTP or HTTPS).
@@ -343,6 +353,20 @@ func (c *Config) setDefaults(_ context.Context) error {
 			if r.UpstreamSOCKS5Proxy == "" && l.UpstreamSOCKS5Proxy != "" {
 				r.UpstreamSOCKS5Proxy = l.UpstreamSOCKS5Proxy
 			}
+		}
+	}
+
+	cert := &c.EphemeralCertificate
+	for i, name := range cert.DNSNames {
+		cert.DNSNames[i] = strings.TrimSpace(name)
+	}
+	for i, addr := range cert.IPAddresses {
+		cert.IPAddresses[i] = strings.TrimSpace(addr)
+	}
+	if len(cert.DNSNames) == 0 && len(cert.IPAddresses) == 0 {
+		cert.DNSNames = c.acmeDomains()
+		if len(cert.DNSNames) == 0 {
+			cert.DNSNames = []string{cert.CommonName}
 		}
 	}
 

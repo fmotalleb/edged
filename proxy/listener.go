@@ -3,9 +3,11 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 
@@ -19,10 +21,11 @@ import (
 
 // Server manages all configured HTTP and HTTPS listener instances.
 type Server struct {
-	cfg     *config.Config
-	acmeMgr *acme.Manager
-	servers []*http.Server
-	mu      sync.Mutex
+	cfg       *config.Config
+	acmeMgr   *acme.Manager
+	ephemeral ephemeralCertificate
+	servers   []*http.Server
+	mu        sync.Mutex
 
 	tlsPassthroughServers []*TLSPassThroughListener
 }
@@ -45,7 +48,7 @@ func (s *Server) StartHTTP(ctx context.Context) error {
 	return s.startListeners(ctx, "http")
 }
 
-// StartHTTPS starts the remaining listeners after certificate acquisition.
+// StartHTTPS starts only the HTTPS listeners.
 func (s *Server) StartHTTPS(ctx context.Context) error {
 	return s.startListeners(ctx, "https")
 }
@@ -82,7 +85,7 @@ func (s *Server) startListeners(ctx context.Context, protocol string) error {
 			if s.acmeMgr != nil {
 				srv.Handler = s.acmeMgr.HTTPChallengeHandler(handler)
 			}
-			if err := s.startHTTPListener(ctx, l, srv); err != nil {
+			if err := s.serveListener(ctx, l, srv); err != nil {
 				return err
 			}
 		}
@@ -120,6 +123,10 @@ func (s *Server) buildTLSConfig(ctx context.Context, l config.ListenerConfig) (*
 		return tlsConfig, nil
 	}
 
+	if _, err := s.ephemeral.get(s.cfg.EphemeralCertificate); err != nil {
+		return nil, fmt.Errorf("generate ephemeral TLS certificate: %w", err)
+	}
+
 	if l.TLS.UseACME {
 		if s.acmeMgr == nil {
 			return nil, fmt.Errorf("listener '%s' requested ACME TLS but ACME manager is not initialized", l.Name)
@@ -128,41 +135,31 @@ func (s *Server) buildTLSConfig(ctx context.Context, l config.ListenerConfig) (*
 			zap.String("listener", l.Name),
 			zap.String("address", l.Address),
 			zap.Strings("domains", l.TLS.Domains))
-		tlsConfig.GetCertificate = s.acmeMgr.GetCertificate
 	} else if l.TLS.CertFile != "" && l.TLS.KeyFile != "" {
 		logger.Info("Loading static TLS certificates on HTTPS listener",
 			zap.String("listener", l.Name),
 			zap.String("cert_file", l.TLS.CertFile),
 			zap.String("key_file", l.TLS.KeyFile))
 		cert, err := tls.LoadX509KeyPair(l.TLS.CertFile, l.TLS.KeyFile)
-		if err != nil {
+		if err == nil {
+			tlsConfig.Certificates = []tls.Certificate{cert}
+			return tlsConfig, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("failed to load static TLS certs for listener '%s': %w", l.Name, err)
 		}
-		tlsConfig.Certificates = []tls.Certificate{cert}
+		logger.Warn("Static TLS file missing, using ephemeral certificate", zap.Error(err))
 	}
 
-	return tlsConfig, nil
-}
-
-// startTLSProxyProtocol creates a proxy protocol listener, appends the server, and starts it.
-func (s *Server) startTLSProxyProtocol(ctx context.Context, l config.ListenerConfig, srv *http.Server, tlsConfig *tls.Config, logger *zap.Logger) error {
-	rawListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", l.Address)
-	if err != nil {
-		return fmt.Errorf("tcp listen on %s for PROXY protocol: %w", l.Address, err)
-	}
-	srv.TLSConfig = tlsConfig
-	srvppListener := &proxyproto.Listener{Listener: rawListener}
-	s.servers = append(s.servers, srv)
-	go func(name string, s *http.Server) {
-		logger.Info("Starting HTTPS reverse proxy listener with PROXY protocol",
-			zap.String("listener", name),
-			zap.String("address", rawListener.Addr().String()),
-			zap.String("proxy_protocol", l.ProxyProtocol))
-		if err := s.ServeTLS(srvppListener, "", ""); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("Fatal HTTPS server error", zap.String("listener", name), zap.Error(err))
+	tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if l.TLS.UseACME {
+			if cert, err := s.acmeMgr.GetCertificate(hello); cert != nil || err != nil {
+				return cert, err
+			}
 		}
-	}(l.Name, srv)
-	return nil
+		return s.ephemeral.get(s.cfg.EphemeralCertificate)
+	}
+	return tlsConfig, nil
 }
 
 // startHTTPSListener configures and starts an HTTPS listener.
@@ -193,28 +190,17 @@ func (s *Server) startHTTPSListener(ctx context.Context, l config.ListenerConfig
 		return nil
 	}
 
-	if proxyProtocolEnabled(l.ProxyProtocol) {
-		return s.startTLSProxyProtocol(ctx, l, srv, tlsConfig, logger)
-	}
-
 	srv.TLSConfig = tlsConfig
-	s.servers = append(s.servers, srv)
-	go func(name, addr string, s *http.Server) {
-		logger.Info("Starting HTTPS reverse proxy listener", zap.String("listener", name), zap.String("address", addr))
-		if err := s.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("Fatal HTTPS server error", zap.String("listener", name), zap.Error(err))
-		}
-	}(l.Name, l.Address, srv)
-	return nil
+	return s.serveListener(ctx, l, srv)
 }
 
-// startHTTPListener configures and starts an HTTP listener.
-func (s *Server) startHTTPListener(ctx context.Context, l config.ListenerConfig, srv *http.Server) error {
+// serveListener binds the socket before starting the HTTP or HTTPS server.
+func (s *Server) serveListener(ctx context.Context, l config.ListenerConfig, srv *http.Server) error {
 	logger := log.FromContext(ctx)
 
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", l.Address)
 	if err != nil {
-		return fmt.Errorf("listen for HTTP on %s: %w", l.Address, err)
+		return fmt.Errorf("listen for %s on %s: %w", l.Protocol, l.Address, err)
 	}
 	srv.Addr = listener.Addr().String()
 	if proxyProtocolEnabled(l.ProxyProtocol) {
@@ -223,10 +209,16 @@ func (s *Server) startHTTPListener(ctx context.Context, l config.ListenerConfig,
 
 	s.servers = append(s.servers, srv)
 	go func() {
-		logger.Info("Starting HTTP server listener", zap.String("listener", l.Name), zap.String("address", srv.Addr),
-			zap.String("proxy_protocol", l.ProxyProtocol))
-		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
-			logger.Fatal("Fatal HTTP server error", zap.String("listener", l.Name), zap.Error(err))
+		logger.Info("Starting server listener", zap.String("listener", l.Name), zap.String("address", srv.Addr),
+			zap.String("protocol", l.Protocol), zap.String("proxy_protocol", l.ProxyProtocol))
+		var serveErr error
+		if srv.TLSConfig != nil {
+			serveErr = srv.ServeTLS(listener, "", "")
+		} else {
+			serveErr = srv.Serve(listener)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			logger.Fatal("Fatal server error", zap.String("listener", l.Name), zap.Error(serveErr))
 		}
 	}()
 	return nil

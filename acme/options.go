@@ -204,7 +204,8 @@ func WithLoadExistingCertificates(enabled bool) ManagerOption {
 	}
 }
 
-// NewManager initializes the ACME manager using functional options.
+// NewManager prepares the local certificate cache and HTTP-01 handler.
+// Only a missing or expiring certificate requires contacting the CA.
 func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 	logger := log.FromContext(ctx)
 
@@ -226,31 +227,45 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfg:      cfg,
-		certs:    make(map[string]*tls.Certificate),
-		certMeta: make(map[string]time.Time),
+		managerOptions: options,
+		certs:          make(map[string]*tls.Certificate),
 	}
 
-	err := mkStorageDirs(cfg)
-	if err != nil {
-		return m, err
-	}
-
-	transport := options.transport
-	if transport == nil {
-		transport, err = newACMETransport(ctx, cfg)
-		if err != nil {
-			return nil, err
+	// Listeners capture this provider before the first order is placed.
+	for _, entry := range cfg.Challenges {
+		if entry.Type == challenge.HTTP01 {
+			m.httpChallenge = &httpChallengeProvider{}
+			break
 		}
 	}
+	if options.loadExistingCerts {
+		if err := m.loadCertificatesFromDisk(ctx); err != nil {
+			logger.Warn("Failed to load certificates from disk", zap.Error(err))
+		}
+	}
+	return m, nil
+}
 
-	m.transport = transport
+// initCertifier runs under obtainMu. Publish the certifier only after successful
+// registration so that the next check can retry a failed initialization.
+func (m *Manager) initCertifier(ctx context.Context) error {
+	cfg := m.cfg
+	if err := mkStorageDirs(cfg); err != nil {
+		return err
+	}
+	if m.transport == nil {
+		transport, err := newACMETransport(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		m.transport = transport
+	}
 
 	accountKeyPath := filepath.Join(cfg.StoragePath, "accounts", "private.key")
 
 	accountKey, err := loadOrCreatePrivateKey(accountKeyPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to manage account private key: %w", err)
+		return fmt.Errorf("failed to manage account private key: %w", err)
 	}
 
 	userPath := filepath.Join(cfg.StoragePath, "accounts", "user.json")
@@ -265,14 +280,16 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 
 	legoCfg := lego.NewConfig(user)
 	legoCfg.CADirURL = cfg.DirectoryURL
-	legoCfg.Certificate.KeyType = options.certKeyType
+	legoCfg.Certificate.KeyType = m.certKeyType
 
-	if options.httpClient != nil {
-		legoCfg.HTTPClient = options.httpClient
+	if m.httpClient != nil {
+		// Lego wraps the transport on each initialization.
+		client := *m.httpClient
+		legoCfg.HTTPClient = &client
 	} else {
 		legoCfg.HTTPClient = &http.Client{
-			Transport: transport,
-			Timeout:   options.httpTimeout,
+			Transport: m.transport,
+			Timeout:   m.httpTimeout,
 		}
 	}
 
@@ -282,36 +299,30 @@ func NewManager(ctx context.Context, opts ...ManagerOption) (*Manager, error) {
 	}
 	core, err := api.New(legoCfg.HTTPClient, legoCfg.UserAgent, legoCfg.CADirURL, accountURL, accountKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create ACME client: %w", err)
+		return fmt.Errorf("failed to create ACME client: %w", err)
 	}
 
-	router, err := m.newChallengeRouter(ctx, core, options)
+	router, err := m.newChallengeRouter(ctx, core)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	m.certifier = certificate.NewCertifier(core, router, certificate.CertifierOptions(legoCfg.Certificate))
 
-	if options.registerAccount && user.Registration == nil {
-		err = registerUser(logger, cfg, registration.NewRegistrar(core, user), options, user, userPath)
+	if m.registerAccount && user.Registration == nil {
+		err = m.registerUser(log.FromContext(ctx), registration.NewRegistrar(core, user), user, userPath)
 		if err != nil {
-			return m, err
+			return err
 		}
 	}
 
-	if options.loadExistingCerts {
-		if err := m.loadCertificatesFromDisk(ctx); err != nil {
-			logger.Warn("Warning during loading certificates from disk", zap.Error(err))
-		}
-	}
-
-	return m, nil
+	m.certifier = certificate.NewCertifier(core, router, certificate.CertifierOptions(legoCfg.Certificate))
+	return nil
 }
 
-func registerUser(logger *zap.Logger, cfg config.ACMEConfig, registrar *registration.Registrar, options managerOptions, user *User, userPath string) error {
-	logger.Info("Registering new ACME account", zap.String("email", cfg.Email))
+func (m *Manager) registerUser(logger *zap.Logger, registrar *registration.Registrar, user *User, userPath string) error {
+	logger.Info("Registering new ACME account", zap.String("email", m.cfg.Email))
 
 	reg, err := registrar.Register(registration.RegisterOptions{
-		TermsOfServiceAgreed: options.termsOfServiceAgreed,
+		TermsOfServiceAgreed: m.termsOfServiceAgreed,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to register ACME account: %w", err)
@@ -385,7 +396,7 @@ func newACMETransport(ctx context.Context, cfg config.ACMEConfig) (*http.Transpo
 
 // Each provider gets a prober with exactly one challenge type. All probers
 // share an account and a certifier, so an order can mix HTTP and DNS names.
-func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, options managerOptions) (*challengeRouter, error) {
+func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core) (*challengeRouter, error) {
 	logger := log.FromContext(ctx)
 	entries := m.cfg.Challenges
 	providers := make([]challenge.Provider, len(entries))
@@ -395,7 +406,7 @@ func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, option
 			continue
 		case "", challenge.DNS01:
 			var err error
-			providers[i], err = m.newDNS01Provider(ctx, options, &entries[i])
+			providers[i], err = m.newDNS01Provider(ctx, &entries[i])
 			if err != nil {
 				return nil, err
 			}
@@ -405,15 +416,12 @@ func (m *Manager) newChallengeRouter(ctx context.Context, core *api.Core, option
 	}
 
 	timeouts := dnsTimeouts(providers)
-	nameservers := resolveRecursiveNameservers(entries, options.recursiveNameservers)
+	nameservers := resolveRecursiveNameservers(entries, m.recursiveNameservers)
 	router := &challengeRouter{entries: entries}
 	for i, p := range entries {
 		solvers := resolver.NewSolversManager(core)
 		var err error
 		if p.Type == challenge.HTTP01 {
-			if m.httpChallenge == nil {
-				m.httpChallenge = &httpChallengeProvider{}
-			}
 			err = solvers.SetHTTP01Provider(m.httpChallenge)
 		} else {
 			provider := timedDNSProvider{Provider: providers[i], propagationTiming: timeouts}
@@ -452,15 +460,14 @@ func resolveRecursiveNameservers(providers []config.ChallengeConfig, override []
 // newDNS01Provider builds the lego challenge provider for one config entry.
 func (m *Manager) newDNS01Provider(
 	ctx context.Context,
-	options managerOptions,
 	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(p.Name)) {
 	case "arvancloud":
-		return m.newArvanCloudDNS01Provider(ctx, options, p)
+		return m.newArvanCloudDNS01Provider(ctx, p)
 
 	case "cloudflare":
-		return m.newCloudflareDNS01Provider(ctx, options, p)
+		return m.newCloudflareDNS01Provider(ctx, p)
 
 	default:
 		return nil, fmt.Errorf("unsupported ACME DNS provider %q (supported: arvancloud, cloudflare)", p.Name)
@@ -471,7 +478,6 @@ func (m *Manager) newDNS01Provider(
 // one acme.challenges entry.
 func (m *Manager) newArvanCloudDNS01Provider(
 	ctx context.Context,
-	options managerOptions,
 	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	logger := log.FromContext(ctx)
@@ -502,7 +508,7 @@ func (m *Manager) newArvanCloudDNS01Provider(
 
 		arvConfig.HTTPClient = &http.Client{
 			Transport: m.transport,
-			Timeout:   options.dnsHTTPTimeout,
+			Timeout:   m.dnsHTTPTimeout,
 		}
 	}
 
@@ -524,7 +530,6 @@ func (m *Manager) newArvanCloudDNS01Provider(
 // one acme.challenges entry.
 func (m *Manager) newCloudflareDNS01Provider(
 	ctx context.Context,
-	options managerOptions,
 	p *config.ChallengeConfig,
 ) (challenge.Provider, error) {
 	logger := log.FromContext(ctx)
@@ -558,7 +563,7 @@ func (m *Manager) newCloudflareDNS01Provider(
 
 		cfConfig.HTTPClient = &http.Client{
 			Transport: m.transport,
-			Timeout:   options.dnsHTTPTimeout,
+			Timeout:   m.dnsHTTPTimeout,
 		}
 	}
 
