@@ -38,7 +38,7 @@ type Config struct {
 type EphemeralCertificateConfig struct {
 	CommonName   string        `yaml:"common_name" mapstructure:"common_name" env:"COMMON_NAME" default:"edged"`
 	Organization string        `yaml:"organization" mapstructure:"organization" env:"ORGANIZATION" default:"edged"`
-	DNSNames     []string      `yaml:"dns_names" mapstructure:"dns_names" env:"DNS_NAMES" validate:"dive,required,ascii"`
+	DNSNames     []string      `yaml:"dns_names" mapstructure:"dns_names" env:"DNS_NAMES" validate:"dive,required,ascii" default:"example.com"`
 	IPAddresses  []string      `yaml:"ip_addresses" mapstructure:"ip_addresses" env:"IP_ADDRESSES" validate:"dive,ip"`
 	Validity     time.Duration `yaml:"validity" mapstructure:"validity" env:"VALIDITY" default:"24h" validate:"gte=1s"`
 }
